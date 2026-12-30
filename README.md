@@ -12,9 +12,19 @@ Application web personnelle (PWA) qui regroupe les services universitaires de Ly
 | `src/app.js.txt` | Fonctionnement de l'application |
 | `src/sw.js.txt` | Mode hors ligne |
 | `src/manifest.txt` | Installation sur l'écran d'accueil |
-| `src/i180.bin`, `src/i192.bin`, `src/i512.bin` | Icônes PNG |
+| `wrangler.toml` | Configuration Cloudflare (pas encore testée pour publier) |
 
 Les fichiers en `.txt` gardent le nom qu'ils ont dans le Worker en ligne.
+
+## Icônes à ajouter
+
+Les trois icônes ne sont pas encore dans ce dépôt. Elles sont nécessaires pour republier l'application à partir d'ici :
+
+| Télécharger | Enregistrer sous |
+|---|---|
+| https://ma-doua.yayou.workers.dev/icon-180.png | `src/i180.bin` |
+| https://ma-doua.yayou.workers.dev/icon-192.png | `src/i192.bin` |
+| https://ma-doua.yayou.workers.dev/icon-512.png | `src/i512.bin` |
 
 ## Sécurité
 
