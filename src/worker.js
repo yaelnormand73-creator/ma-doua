@@ -157,7 +157,7 @@ async function moodle(s) {
   ]);
   if (!c) throw new Fail(502, 'Moodle ne donne pas la liste des cours.');
   return {
-    courses: c.courses.map(x => ({ id: x.id, name: x.fullname, cat: x.coursecategory || '', progress: x.hasprogress ? x.progress : null })),
+    courses: c.courses.map(x => ({ id: x.id, name: x.fullname, cat: x.coursecategory || '', progress: x.hasprogress ? x.progress : null, fav: !!x.isfavourite, end: x.enddate || 0 })),
     events: ((e && e.events) || []).map(x => ({ name: x.activityname || x.name, course: x.course ? x.course.fullname : '', at: x.timesort * 1000, url: x.url }))
   };
 }
@@ -170,6 +170,37 @@ async function course(s, body) {
   for (const c of d.cm || []) by[c.id] = { id: +c.id, name: c.name, url: c.url || '', kind: (/\/mod\/(\w+)\//.exec(c.url || '') || [])[1] || c.module || '' };
   return { sections: (d.section || []).map(x => ({ title: x.title || '', items: (x.cmlist || []).map(i => by[i]).filter(Boolean) })) };
 }
+// Ouvre une adresse Moodle, en se reconnectant si la session a expiré.
+async function moodleGet(s, url) {
+  let r = await browse(s, url);
+  if (r.text && !inMoodle(r)) { await moodlePage(s); r = await browse(s, url); }
+  return r;
+}
+// Pages d'activité consultables. Aucune action (dépôt, tentative, réponse) n'est possible par ici.
+const ACTIVITY = /^\/mod\/(?:(?:assign|attendance|book|choice|choicegroup|data|feedback|folder|forum|glossary|page|questionnaire|quiz|scheduler|url|wiki|workshop)\/view\.php\?id=\d+(?:&chapterid=\d+)?|forum\/discuss\.php\?d=\d+)$/;
+async function activity(s, body) {
+  const path = String(body.path || '');
+  if (!ACTIVITY.test(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Moodle.');
+  const r = await moodleGet(s, MOODLE + path + (path.startsWith('/mod/url/') ? '&forceview=1' : ''));
+  if (!inMoodle(r) || r.status >= 400 || !r.url.pathname.startsWith('/mod/')) throw new Fail(502, 'Cette page s’ouvre seulement sur le site Moodle.');
+  const at = r.text.indexOf('id="region-main"'), html = at < 0 ? r.text : r.text.slice(r.text.lastIndexOf('<', at));
+  return { html: html.replace(/<(script|style|svg|noscript)\b[\s\S]*?<\/\1>/gi, '').slice(0, 600000) };
+}
+function fileName(r) {
+  const cd = r.res.headers.get('Content-Disposition') || '', type = (r.res.headers.get('Content-Type') || '').split(';')[0];
+  let n = (/filename\*=(?:UTF-8'')?"?([^";]+)/i.exec(cd) || /filename="?([^";]+)/i.exec(cd) || [])[1] || r.url.pathname.split('/').pop() || 'document';
+  try { n = decodeURIComponent(n); } catch {}
+  return /\.\w{1,5}$/.test(n) || !/pdf/i.test(type) ? n : n + '.pdf';
+}
+function sendFile(r) {
+  if (r.status !== 200 || r.text) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
+  return new Response(r.res.body, { headers: { 'Content-Type': 'application/octet-stream', 'X-Type': (r.res.headers.get('Content-Type') || '').split(';')[0], 'X-Name': encodeURIComponent(fileName(r)) } });
+}
+async function moodleDoc(s, body) {
+  const path = String(body.path || ''), url = path.startsWith('/pluginfile.php/') ? new URL(MOODLE + path) : null;
+  if (!url || url.origin !== MOODLE || !url.pathname.startsWith('/pluginfile.php/')) throw new Fail(400, 'Document inconnu.');
+  return sendFile(await moodleGet(s, url.href));
+}
 async function moodleFile(s, body) {
   const url = MOODLE + '/mod/resource/view.php?redirect=1&id=' + number(body.id);
   let r = await browse(s, url);
@@ -179,15 +210,17 @@ async function moodleFile(s, body) {
     if (!link) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
     r = await browse(s, link[0].replace(/&amp;/g, '&'));
   }
-  if (r.status !== 200 || r.text) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
-  return new Response(r.res.body, { headers: { 'Content-Type': 'application/octet-stream', 'X-Type': (r.res.headers.get('Content-Type') || '').split(';')[0], 'X-Name': encodeURIComponent(decodeURIComponent(r.url.pathname.split('/').pop())) } });
+  return sendFile(r);
 }
 async function mascol(s, body) {
   const path = String(body.path || '/etu');
-  if (!/^\/etu(\/[\w\/.-]*)?(\?[\w=&%.-]*)?$/.test(path) || path.includes('..') || /logout|deconn|suppr|delete|remove|valid|annul|confirm|submit|save/i.test(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Mascol.');
+  if (!/^\/[\w\/.~%-]*(\?[\w=&%.+~:;,\/-]*)?$/.test(path) || path.startsWith('//') || path.includes('..') || /logout|deconn|suppr|delete|remove|valid|annul|confirm|submit|save/i.test(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Mascol.');
   const r = await open(s, MASCOL + path);
-  const main = /<main[\s\S]*<\/main>/i.exec(r.text) || /<body[\s\S]*<\/body>/i.exec(r.text);
-  return { path: r.url.pathname + r.url.search, html: (main ? main[0] : r.text).replace(/<(script|style|svg|nav|noscript)\b[\s\S]*?<\/\1>/gi, '').slice(0, 400000) };
+  if (r.url.origin !== MASCOL) throw new Fail(502, 'Cette page s’ouvre seulement sur le site Mascol.');
+  if (!r.text && !/html|json/.test(r.res.headers.get('Content-Type') || 'html')) return sendFile(r);
+  const page = r.text.replace(/<(script|style|svg|noscript)\b[\s\S]*?<\/\1>/gi, ''), main = /<main[\s\S]*<\/main>/i.exec(page), all = main || /<body[\s\S]*<\/body>/i.exec(page);
+  const html = (all ? all[0] : page).replace(/<(nav|aside)\b[\s\S]*?<\/\1>/gi, '').replace(main ? /$^/ : /<footer\b[\s\S]*?<\/footer>/gi, '');
+  return { path: r.url.pathname + r.url.search, html: html.slice(0, 400000), menu: (page.match(/<(nav|aside)\b[\s\S]*?<\/\1>/gi) || []).join('').slice(0, 100000) };
 }
 
 // ---------- Mails : IMAP en lecture seule (EXAMINE et BODY.PEEK ne modifient rien) ----------
@@ -507,7 +540,7 @@ async function calendar(body) {
 }
 
 // ---------- Entrée ----------
-const SERVICES = { grades, moodle, course, file: moodleFile, mascol, mails: anyMails, mail: anyMail, part: anyFile };
+const SERVICES = { grades, moodle, course, activity, file: moodleFile, doc: moodleDoc, mascol, mails: anyMails, mail: anyMail, part: anyFile };
 async function api(request, env, name) {
   const headers = new Headers({ ...SAFE, 'Cache-Control': 'no-store' });
   try {
