@@ -33,6 +33,7 @@ let theme = read('theme', 'auto');
 let ical = read('ical', '');
 let events = read('events', []);
 let synced = read('synced', 0);
+let moved = read('moved', {}), tried = 0;
 let syncError = '', busy = false, editing = -1, draft = '';
 const TABS = [['home','Accueil'],['agenda','Agenda'],['grades','Notes'],['mails','Mails'],['more','Plus']];
 const SUBS = ['moodle','mascol','links','settings'];
@@ -40,8 +41,9 @@ let tab = [...TABS.map(t => t[0]), ...SUBS].includes(location.hash.slice(1)) ? l
 
 // Compte Lyon 1 : le mot de passe n'est jamais gardé ici, seulement l'identifiant affiché.
 let account = read('account', '');
-const data = {grades: read('grades', null), mails: read('mails', null), moodle: read('moodle', null), mascol: null};
+const data = {grades: (g => g && g.v === 2 ? g : null)(read('grades', null)), mails: (m => m && m.v === 2 ? m : null)(read('mails', null)), moodle: read('moodle', null), mascol: null};
 const loading = {}, errors = {}, pending = new Set();
+let opened = new Set(read('opened', [])), gathering = '';
 let seen = read('seen', null), semester = '', chain = Promise.resolve();
 
 const day0 = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -66,7 +68,7 @@ function parseIcs(text){
     if (line === 'END:VEVENT') {
       if (e && e.s && e.STATUS !== 'CANCELLED') {
  const end = e.e ? e.e.t : e.s.t + (e.s.all ? 864e5 : 36e5);
-        const note = (e.DESCRIPTION || '').split('\n').map(x => x.trim()).filter(x => x && !/export[ée]/i.test(x)).join('\n');
+ const note = (e.DESCRIPTION || '').split('\n').map(x => x.trim()).filter(x => x && !/export[ée]/i.test(x)).join('\n');
         out.push({title:(e.SUMMARY || 'Cours').trim(), place:(e.LOCATION || '').trim(), note, start:e.s.t, end, all:e.s.all});
       }
       e = null; continue;
@@ -89,16 +91,28 @@ async function askRelay(url){
   try { j = await r.json(); } catch {}
   throw new Error(j && j.error || 'Le relais ne répond pas (erreur ' + r.status + ').');
 }
+// Salles modifiées depuis la dernière actualisation, pour les deux semaines à venir.
+const courseKey = e => e.start + '|' + e.title;
+function roomChanges(before, list){
+  const now = Date.now(), old = new Map();
+  for (const e of before) { const k = courseKey(e); if (!old.has(k)) old.set(k, []); old.get(k).push(e.place); }
+  return list.filter(e => e.place && e.start > now && e.start < now + 12096e5 && old.has(courseKey(e)) && !old.get(courseKey(e)).includes(e.place));
+}
 async function sync(manual, candidate){
   const url = candidate || ical;
   if (!url || busy) return;
-  busy = true; if (manual) render();
+  busy = true; tried = Date.now(); if (manual) render();
   try {
     const list = parseIcs(await askRelay(url));
     if (candidate) { if (!write('ical', candidate)) return; ical = candidate; draft = ''; }
+    const changes = candidate ? [] : roomChanges(events, list);
+    for (const k of Object.keys(moved)) if (parseInt(k, 10) < Date.now()) delete moved[k];
+    for (const e of changes) moved[courseKey(e)] = e.place;
+    write('moved', moved);
     events = list; synced = Date.now(); syncError = '';
     write('events', events); write('synced', synced);
-    if (manual) notify(list.length ? list.length + ' cours chargés' : 'Lien valide, mais aucun cours dedans');
+    if (changes.length) notify(changes.length > 1 ? changes.length + ' salles ont changé' : 'Salle changée : ' + changes[0].title + ' → ' + changes[0].place);
+    else if (manual) notify(list.length ? list.length + ' cours chargés' : 'Lien valide, mais aucun cours dedans');
   } catch (err) {
     syncError = err.message;
     if (manual) notify(err.message);
@@ -116,10 +130,10 @@ function until(e){
 }
 function dur(ms){ const m = Math.max(1, Math.ceil(ms / 6e4)); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + String(m % 60).padStart(2, '0') : ''); }
 function course(e){
-  return '<button class="course' + (e.end < Date.now() ? ' past' : '') + '" data-course="' + events.indexOf(e) + '" style="--hue:' + hue(e.title) + '"><time>' + (e.all ? 'Jour' : hm(e.start) + '<span>' + hm(e.end) + '</span>') + '</time><i></i><div><strong>' + esc(e.title) + '</strong><p class="small muted">' + esc(e.place || 'Salle non indiquée') + '</p></div></button>';
+  return '<button class="course' + (e.end < Date.now() ? ' past' : '') + '" data-course="' + events.indexOf(e) + '" style="--hue:' + hue(e.title) + '"><time>' + (e.all ? 'Jour' : hm(e.start) + '<span>' + hm(e.end) + '</span>') + '</time><i></i><div><strong>' + esc(e.title) + '</strong><p class="small muted">' + esc(e.place || 'Salle non indiquée') + (e.place && moved[courseKey(e)] === e.place ? ' <span class="tag">Nouvelle salle</span>' : '') + '</p></div></button>';
 }
 const tile = l => '<a class="link" href="' + esc(l.url) + '" target="_blank" rel="noopener noreferrer" style="--hue:' + hue(l.name) + '"><span class="letter">' + esc(l.name.charAt(0).toUpperCase()) + '</span><span>' + esc(l.name) + '</span></a>';
-const header = (t, s) => '<header>' + (SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="more" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1>' + esc(t) + '</h1></div><button class="round glass" data-action="theme" aria-label="Changer de thème">' + ico('theme') + '</button></header>';
+const header = (t, s, c) => '<header>' + (SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="more" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1' + (c ? ' class="' + c + '"' : '') + '>' + esc(t) + '</h1></div><button class="round glass" data-action="theme" aria-label="Changer de thème">' + ico('theme') + '</button></header>';
 function status(){
   if (!ical) return '';
   const when = synced ? 'Mis à jour ' + (day0(new Date(synced)).getTime() === day0(new Date()).getTime() ? 'à ' : 'le ' + fmt(synced, {day:'numeric', month:'short'}) + ' à ') + hm(synced) : 'Jamais synchronisé';
@@ -140,7 +154,7 @@ function home(){
   const num = (d, f) => d ? f(d) : '–';
   const soon = d => d.events.filter(e => e.at > Date.now()).length;
   const pills = account
-    ? '<div class="pills wide">' + pill('mails', num(data.mails, d => d.unseen), 'non lus', 'mails') + pill('grades', num(data.grades, () => freshKeys().length), 'nouvelles notes', 'grades') + pill('moodle', num(data.moodle, soon), 'échéances', 'moodle') + '</div>'
+    ? '<div class="pills wide">' + pill('mails', num(data.mails, unread), 'non lus', 'mails') + pill('grades', num(data.grades, () => freshKeys().length), 'nouvelles notes', 'grades') + pill('moodle', num(data.moodle, soon), 'échéances', 'moodle') + '</div>'
     : '<section class="card wide">' + askLogin('Notes, mails et Moodle, directement ici') + '</section>';
   const last = lastGrades(3);
   const recent = last.length ? '<section class="card"><div class="head"><h2>Dernières notes</h2><button class="textbtn" data-tab="grades">Tout voir</button></div>' + last.map(gradeRow).join('') + '</section>' : '';
@@ -187,24 +201,27 @@ function monthView(){
 }
 function agenda(){
   const first = monday(selected), list = on(selected);
-  const label = zoom === 'week' ? fmt(first, {day:'numeric', month:'short'}) + ' – ' + fmt(add(first, 6), {day:'numeric', month:'short'}) : cap(fmt(selected, {month:'long', year:'numeric'}));
-  const pane = zoom === 'week' ? weekView() : zoom === 'month' ? monthView() : '<section class="card"><h2>' + longDay(selected) + '</h2>' + (list.length ? list.map(course).join('') : '<p class="empty muted">Aucun cours ce jour-là.</p>') + '</section>';
-  return header('Agenda', label) + '<div class="week"><button class="iconbtn" data-shift="-1" aria-label="Précédent">' + ico('left') + '</button><div class="seg glass" role="group" aria-label="Zoom"><span class="segbubble" style="transform:translateX(' + ZOOMS.indexOf(zoom) * 100 + '%)"></span>' + [['day','Jour'],['week','Semaine'],['month','Mois']].map(z => '<button data-zoom="' + z[0] + '" aria-pressed="' + (zoom === z[0]) + '">' + z[1] + '</button>').join('') + '</div><button class="iconbtn" data-shift="1" aria-label="Suivant">' + ico('right') + '</button></div>' + (zoom === 'day' ? strip() : '') + '<div id="pane">' + (ical ? pane : connect()) + '</div><p class="center"><button class="textbtn" data-action="today">Revenir à aujourd’hui</button></p>' + status();
+  const last = add(first, 6), span = first.getMonth() === last.getMonth(), month = cap(fmt(selected, {month:'long', year:'numeric'}));
+  const label = zoom === 'week' ? (span ? first.getDate() + ' – ' + fmt(last, {day:'numeric', month:'long'}) : fmt(first, {day:'numeric', month:'short'}) + ' – ' + fmt(last, {day:'numeric', month:'short'})) : zoom === 'month' ? month : longDay(selected);
+  const pane = zoom === 'week' ? weekView() : zoom === 'month' ? monthView() : '<section class="card">' + (list.length ? '<h2>' + list.length + ' cours</h2>' : '') + (list.length ? list.map(course).join('') : '<p class="empty muted">Aucun cours ce jour-là.</p>') + '</section>';
+  return header(label, zoom === 'month' ? 'Agenda' : zoom === 'week' ? 'Semaine · ' + (span ? month : cap(fmt(first, {month:'long'})) + ' – ' + fmt(last, {month:'long', year:'numeric'})) : selected.getTime() === day0(new Date()).getTime() ? 'Aujourd’hui · ' + selected.getFullYear() : month, 'date') + '<div class="week"><button class="iconbtn" data-shift="-1" aria-label="Précédent">' + ico('left') + '</button><div class="seg glass" role="group" aria-label="Zoom"><span class="segbubble" style="transform:translateX(' + ZOOMS.indexOf(zoom) * 100 + '%)"></span>' + [['day','Jour'],['week','Semaine'],['month','Mois']].map(z => '<button data-zoom="' + z[0] + '" aria-pressed="' + (zoom === z[0]) + '">' + z[1] + '</button>').join('') + '</div><button class="iconbtn" data-shift="1" aria-label="Suivant">' + ico('right') + '</button></div>' + (zoom === 'day' ? strip() : '') + '<div id="pane">' + (ical ? pane : connect()) + '</div><p class="center"><button class="textbtn" data-action="today">Revenir à aujourd’hui</button></p>' + status();
 }
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 let sliding = false, drag = null;
-function anim(el, frames, ms){ return !el || calm.matches ? Promise.resolve() : el.animate(frames, {duration:ms, easing:'cubic-bezier(.22,.9,.3,1)', fill:'none'}).finished.catch(() => {}); }
+let still = 0;
+function anim(el, frames, ms, fill){ return !el || calm.matches ? Promise.resolve() : el.animate(frames, {duration:ms, easing:'cubic-bezier(.22,.9,.3,1)', fill:fill || 'none'}).finished.catch(() => {}); }
 function moveBubble(before, sel, n){
   const b = document.querySelector(sel); if (!b || before === n) return;
   anim(b, [{transform:'translateX(' + before * 100 + '%)'}, {transform:'translateX(' + n * 100 + '%)'}], 320);
 }
 async function change(dir, apply, x){
   if (sliding) return; sliding = true;
-  const w = innerWidth, p = $('pane'), before = (selected.getDay() + 6) % 7;
-  await anim(p, [{transform:'translateX(' + (x || 0) + 'px)', opacity:1}, {transform:'translateX(' + (-dir * w * .4) + 'px)', opacity:0}], 130);
-  apply(); render(); sliding = false;
+  const from = x || 0, before = (selected.getDay() + 6) % 7;
+  await anim($('pane'), [{transform:'translateX(' + from + 'px)', opacity:1 - Math.min(.5, Math.abs(from) / innerWidth)}, {transform:'translateX(' + (from - dir * 20) + 'px)', opacity:0}], 110, 'forwards');
+  apply(); render(); sliding = false; still = Date.now() + 280;
   moveBubble(before, '.daybubble', (selected.getDay() + 6) % 7);
-  anim($('pane'), [{transform:'translateX(' + dir * w * .3 + 'px)', opacity:0}, {transform:'none', opacity:1}], 280);
+  anim(document.querySelector('h1.date'), [{opacity:.25}, {opacity:1}], 240);
+  anim($('pane'), [{transform:'translateX(' + dir * 24 + 'px)', opacity:0}, {transform:'translateX(0)', opacity:1}], 240);
 }
 function shift(dir, unit, x){
   const u = unit || zoom;
@@ -220,10 +237,11 @@ function pick(t){
 async function zoomTo(z, scale){
   if (z === zoom || sliding) return; sliding = true;
   const out = ZOOMS.indexOf(z) > ZOOMS.indexOf(zoom), before = ZOOMS.indexOf(zoom);
-  await anim($('pane'), [{transform:'scale(' + (scale || 1) + ')', opacity:1}, {transform:'scale(' + (out ? .8 : 1.2) + ')', opacity:0}], 130);
-  zoom = z; write('zoom', z); render(); sliding = false;
+  await anim($('pane'), [{transform:'scale(' + (scale || 1) + ')', opacity:1}, {transform:'scale(' + (out ? .94 : 1.06) + ')', opacity:0}], 120, 'forwards');
+  zoom = z; write('zoom', z); render(); sliding = false; still = Date.now() + 300;
   moveBubble(before, '.segbubble', ZOOMS.indexOf(z));
-  anim($('pane'), [{transform:'scale(' + (out ? 1.15 : .86) + ')', opacity:0}, {transform:'none', opacity:1}], 300);
+  anim(document.querySelector('h1.date'), [{opacity:.25}, {opacity:1}], 240);
+  anim($('pane'), [{transform:'scale(' + (out ? 1.05 : .95) + ')', opacity:0}, {transform:'none', opacity:1}], 300);
 }
 function linksScreen(){
   return header('Mes liens', links.length + (links.length > 1 ? ' raccourcis' : ' raccourci')) + '<section class="card">' + (links.length ? links.map((l, i) => '<div class="row"><div><strong>' + esc(l.name) + '</strong><p class="muted">' + esc(new URL(l.url).hostname) + '</p></div>' + [['up','Monter',i === 0],['down','Descendre',i === links.length - 1],['edit','Modifier',false],['trash','Supprimer',false]].map(b => '<button class="iconbtn" data-link="' + b[0] + '" data-i="' + i + '" aria-label="' + b[1] + ' ' + esc(l.name) + '"' + (b[2] ? ' disabled' : '') + '>' + ico(b[0]) + '</button>').join('') + '</div>').join('') : '<p class="empty muted">Aucun raccourci.</p>') + '<div class="actions"><button class="btn" data-action="add">Ajouter un lien</button><button class="btn soft" data-action="copy">Copier mes liens</button><button class="btn soft" data-action="import">Importer</button></div></section>';
@@ -255,8 +273,9 @@ const LOAD = {
     return parseTomuss(r);
   },
   async mails(){
-    const r = await api('mails');
-    return {...r, list:r.list.map(m => ({uid:m.uid, seen:m.seen, at:imapDate(m.date), subject:words(m.subject), name:words(m.name), mail:m.mail}))};
+    const r = joinMails(data.mails, await mailPage(0)), done = new Set(r.list.filter(m => m.seen).map(m => String(m.uid)));
+    opened = new Set([...opened].filter(u => !done.has(u))); write('opened', [...opened]);
+    return r;
   },
   moodle: () => api('moodle'),
   mascol: () => api('mascol', {path:mascolPath})
@@ -270,7 +289,7 @@ function load(name, manual){
       if (!account) return;
       const v = await LOAD[name](); if (!account) return;
       data[name] = {...v, at:Date.now()}; delete errors[name];
-      if (name !== 'mascol') write(name, data[name]);
+      if (name === 'mails') keepMails(); else if (name !== 'mascol') write(name, data[name]);
       if (name === 'grades' && !seen) { seen = gradeKeys(); write('seen', seen); }
     } catch (e) {
       errors[name] = e;
@@ -288,9 +307,9 @@ function refreshAll(manual){
   }
 }
 function forget(){
-  account = ''; seen = null; semester = ''; mascolPath = '/etu';
+  account = ''; opened = new Set(); seen = null; semester = ''; mascolPath = '/etu';
   for (const n of Object.keys(data)) { data[n] = null; delete errors[n]; }
-  ['account','grades','mails','moodle','seen'].forEach(k => localStorage.removeItem('ma-doua-' + k));
+  ['account','grades','mails','moodle','seen','opened'].forEach(k => localStorage.removeItem('ma-doua-' + k));
 }
 async function logout(){ forget(); render(); await Promise.allSettled([...pending]); await api('logout'); forget(); }
 const state = (n, empty) => errors[n] ? '<p class="error" role="alert">' + esc(errors[n].message) + '</p>' : data[n] ? (empty || '') : '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
@@ -305,6 +324,8 @@ function decodeTomuss(raw){
   try { return JSON.parse(clean(raw.replace(find, m => JSON.stringify(text(m)).slice(1, -1)))); }
   catch { return JSON.parse(clean(raw.replace(find, text))); }
 }
+const MARKS = ['note','moy','cow','max','replace','notation','annotate'], HIDDEN = /^(id|nom|pr[ée]nom|groupe|grp|s[ée]q(uence)?|code[ _]?[ée]tape|[ée]tape|inscrit)$/i;
+const place2 = (r, n) => Number.isInteger(r) && r >= 0 && n > 0 ? [r + 1, n] : null;
 function parseTomuss(r){
   let j; try { j = decodeTomuss(r.raw); } catch { throw new Error('Les données de Tomuss n’ont pas pu être lues.'); }
   const get = k => (j.find(e => Array.isArray(e) && e[0] === k) || [])[1];
@@ -312,28 +333,39 @@ function parseTomuss(r){
     code:String(u.ue || ''), title:String(u.table_title || u.ue || 'UE'),
     items:(u.columns || []).map((c, i) => {
       const cell = (u.line || [])[i] || [], v = cell[0], st = (u.stats || {})[c.the_id] || {}, type = String(c.type || '').toLowerCase();
-      if (v === '' || v === null || v === undefined || type === 'upload') return null;
-      const isNote = ['note','moy','cow'].includes(type), n = isNote ? Number(String(v).replace(',', '.')) : NaN, top = /;\s*([\d.]+)/.exec(c.minmax || '');
-      return {name:String(c.title || '').replace(/_/g, ' '), value:Number.isFinite(n) ? n : String(v).slice(0, 200), max:Number.isFinite(n) ? (top ? +top[1] : 20) : 0, avg:Number.isFinite(parseFloat(st.average)) ? parseFloat(st.average) : null, med:Number.isFinite(parseFloat(st.mediane)) ? parseFloat(st.mediane) : null, date:String(cell[2] || '')};
+      const name = String(c.title || '').replace(/_/g, ' ').trim();
+      if (v === '' || v === null || v === undefined || !MARKS.includes(type) || HIDDEN.test(name)) return null;
+      const n = Number(String(v).replace(',', '.')), good = Number.isFinite(n), top = /;\s*([\d.]+)/.exec(c.minmax || ''), num = x => Number.isFinite(parseFloat(x)) ? parseFloat(x) : null;
+      if (!good && type === 'cow') return null;
+      return {name, value:good ? n : String(v).slice(0, 200), max:good ? (top ? +top[1] : 20) : 0, avg:num(st.average), med:num(st.mediane), rank:place2(st.rank, st.nr), rankGrp:place2(st.rank_grp, st.nr_in_grp), date:String(cell[2] || '')};
     }).filter(Boolean)
   }));
   const sems = Object.values(get('Semesters') || {}).map(u => { const m = /\/S\/(\d{4}\/[^\/?]+)/.exec(String(u)); return m && decodeURIComponent(m[1]); }).filter(Boolean);
-  return {sem:r.sem, sems:[...new Set([r.sem, ...sems])].sort((a, b) => { const k = s => s.slice(0, 4) + (s.includes('Automne') ? 2 : 1); return k(b).localeCompare(k(a)); }), units};
+  return {v:2, sem:r.sem, sems:[...new Set([r.sem, ...sems])].sort((a, b) => { const k = s => s.slice(0, 4) + (s.includes('Automne') ? 2 : 1); return k(b).localeCompare(k(a)); }), units};
 }
 const marks = () => data.grades ? data.grades.units.flatMap(u => u.items.filter(i => i.max).map(i => ({...i, unit:u.title, key:[data.grades.sem, u.code, i.name, i.value].join('|')}))) : [];
 const gradeKeys = () => marks().map(m => m.key);
 const freshKeys = () => seen ? gradeKeys().filter(k => !seen.includes(k)) : [];
 const lastGrades = n => marks().sort((a, b) => b.date.localeCompare(a.date)).slice(0, n);
 const nf = n => n.toLocaleString('fr-FR', {maximumFractionDigits:2});
+const openGrades = new Set(), flips = new Set();
+let compact = read('compact', true) !== false;
+const unitOpen = k => compact === flips.has(k);
 function gradeRow(g){
-  if (!g.max) return '<div class="grade text"><span class="muted">' + esc(g.name) + '</span><strong>' + esc(g.value) + '</strong></div>';
-  const fresh = g.key && seen && !seen.includes(g.key);
-  return '<div class="grade"><div><strong>' + esc(g.name) + (fresh ? ' <span class="tag">Nouveau</span>' : '') + '</strong><p class="small muted">' + (g.unit ? esc(g.unit) : [g.avg !== null ? 'Moyenne ' + nf(g.avg) : '', g.med !== null ? 'médiane ' + nf(g.med) : ''].filter(Boolean).join(' · ')) + '</p></div><p class="mark"><b>' + nf(g.value) + '</b>/' + nf(g.max) + '</p><div class="meter"><i style="width:' + Math.max(0, Math.min(100, g.value / g.max * 100)) + '%"></i>' + (g.avg !== null ? '<u style="left:' + Math.max(0, Math.min(100, g.avg / g.max * 100)) + '%"></u>' : '') + '</div></div>';
+  if (!g.max) return '<div class="gradebox"><div class="grade text"><span class="muted">' + esc(g.name) + '</span><strong>' + esc(g.value) + '</strong></div></div>';
+  const fresh = g.key && seen && !seen.includes(g.key), open = openGrades.has(g.key), pct = v => Math.max(0, Math.min(100, v / g.max * 100));
+  const cell = (v, l) => '<span><b>' + v + '</b>' + l + '</span>', pos = r => r ? r[0] + (r[0] === 1 ? 'er' : 'e') + '<small> / ' + r[1] + '</small>' : '–';
+  return '<div class="gradebox' + (open ? ' open' : '') + '"><button class="grade" data-grade="' + esc(g.key) + '" aria-expanded="' + open + '"><span class="gname"><strong>' + esc(g.name) + (fresh ? ' <span class="tag">Nouveau</span>' : '') + '</strong>' + (g.unit ? '<span class="small muted">' + esc(g.unit) + '</span>' : '') + '</span><span class="mark"><b>' + nf(g.value) + '</b>/' + nf(g.max) + '</span></button><div class="fold"><div><div class="stats">' + cell(pos(g.rankGrp), 'Classe') + cell(pos(g.rank), 'Promo') + cell(g.avg !== null ? nf(g.avg) : '–', 'Moyenne') + cell(g.med !== null ? nf(g.med) : '–', 'Médiane') + '</div><div class="meter"><i style="width:' + pct(g.value) + '%"></i>' + (g.avg !== null ? '<u style="left:' + pct(g.avg) + '%"></u>' : '') + '</div></div></div></div>';
+}
+function unitCard(u, sem){
+  const k = u.code || u.title, open = unitOpen(k), items = u.items.map(i => ({...i, key:[sem, u.code, i.name, i.value].join('|')}));
+  const fresh = seen ? items.filter(i => i.max && !seen.includes(i.key)).length : 0;
+  return '<section class="card unit' + (open ? ' open' : '') + '"><button class="unithead" data-unit="' + esc(k) + '" aria-expanded="' + open + '"><h2>' + esc(u.title) + '</h2>' + (fresh ? '<span class="tag">' + fresh + (fresh > 1 ? ' nouvelles' : ' nouvelle') + '</span>' : '') + ico('down') + '</button><div class="fold"><div>' + items.map(gradeRow).join('') + '</div></div></section>';
 }
 function gradesScreen(){
   if (!account) return guard('Notes', 'Tomuss');
   const d = data.grades, units = d ? d.units.filter(u => u.items.length) : [];
-  return header('Notes', d ? d.sem.split('/').reverse().join(' ') : 'Tomuss') + (d && d.sems.length > 1 ? '<div class="chips">' + d.sems.map(s => '<button class="' + (s === (semester || d.sem) ? 'on' : '') + '" data-sem="' + esc(s) + '">' + esc(s.split('/').reverse().join(' ')) + '</button>').join('') + '</div>' : '') + (!d || errors.grades ? '<section class="card">' + state('grades') + '</section>' : '') + (d ? '<div class="stack two mt16">' + (units.length ? units.map(u => '<section class="card"><h2>' + esc(u.title) + '</h2>' + u.items.map(i => gradeRow({...i, key:[d.sem, u.code, i.name, i.value].join('|')})).join('') + '</section>').join('') : '<section class="card"><p class="empty muted">Aucune note pour ce semestre.</p></section>') + '</div>' : '') + stamp('grades');
+  return header('Notes', d ? d.sem.split('/').reverse().join(' ') : 'Tomuss') + (d && d.sems.length > 1 ? '<div class="chips">' + d.sems.map(s => '<button class="' + (s === (semester || d.sem) ? 'on' : '') + '" data-sem="' + esc(s) + '">' + esc(s.split('/').reverse().join(' ')) + '</button>').join('') + '</div>' : '') + (units.length ? '<div class="seg duo glass" role="group" aria-label="Affichage des notes"><span class="segbubble" style="transform:translateX(' + (compact ? 0 : 100) + '%)"></span><button data-compact="1" aria-pressed="' + compact + '">UE seulement</button><button data-compact="0" aria-pressed="' + !compact + '">Toutes les notes</button></div>' : '') + (!d || errors.grades ? '<section class="card">' + state('grades') + '</section>' : '') + (d ? '<div class="stack two mt16">' + (units.length ? units.map(u => unitCard(u, d.sem)).join('') : '<section class="card"><p class="empty muted">Aucune note pour ce semestre.</p></section>') + '</div>' : '') + stamp('grades');
 }
 
 // ---------- Mails ----------
@@ -359,7 +391,7 @@ function safeHtml(html, base){
       let el = to;
       if (t === 'A') {
         let u = null; try { u = new URL(n.getAttribute('href'), base); } catch {}
-        if (u && base && u.origin === new URL(base).origin && u.pathname.startsWith('/etu')) { el = document.createElement('button'); el.className = 'inlink'; el.dataset.mascol = u.pathname + u.search; }
+ if (u && base && u.origin === new URL(base).origin && u.pathname.startsWith('/etu')) { el = document.createElement('button'); el.className = 'inlink'; el.dataset.mascol = u.pathname + u.search; }
         else if (u && ['http:','https:','mailto:'].includes(u.protocol)) { el = document.createElement('a'); el.href = u.href; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
       } else if (KEEP.includes(t)) el = document.createElement(t);
       else if (TABLE.includes(t)) el = document.createElement(base ? t : t === 'TD' || t === 'TH' ? 'DIV' : 'SPAN');
@@ -371,24 +403,66 @@ function safeHtml(html, base){
   return box.innerHTML;
 }
 const plainHtml = t => esc(t).replace(/https?:\/\/[^\s<>]+[^\s<>.,;:!?)\]]/g, u => /&#\d*$/.test(u) ? u : '<a href="' + u + '" target="_blank" rel="noopener noreferrer">' + u + '</a>').replace(/\r?\n/g, '<br>');
-const shortDate = t => day0(new Date(t)).getTime() === day0(new Date()).getTime() ? hm(t) : fmt(t, {day:'numeric', month:'short'});
+const shortDate = t => !t ? '' : day0(new Date(t)).getTime() === day0(new Date()).getTime() ? hm(t) : fmt(t, {day:'numeric', month:'short', ...(new Date(t).getFullYear() === new Date().getFullYear() ? {} : {year:'numeric'})});
+const fullDate = t => t ? ' · ' + cap(fmt(t, {weekday:'long', day:'numeric', month:'long', year:'numeric'})) + ' à ' + hm(t) : '';
+// Un mail ouvert ici compte comme lu dans l'appli ; rien n'est modifié dans la boîte de la fac.
+const isRead = m => m.seen || opened.has(String(m.uid));
+const unread = () => data.mails ? Math.max(0, data.mails.unseen - data.mails.list.filter(m => !m.seen && isRead(m)).length) : 0;
+const keepMails = () => write('mails', {...data.mails, end:false, list:data.mails.list.slice(0, 200)});
+async function mailPage(from){
+  const r = await api('mails', {from});
+  return {...r, v:2, list:r.ews ? r.list : r.list.map(m => ({uid:m.uid, seen:m.seen, at:imapDate(m.date) || Date.parse(m.sent) || 0, subject:words(m.subject), name:words(m.name), mail:m.mail}))};
+}
+// Après une actualisation, garde les anciens mails déjà chargés si rien n'a été supprimé entre-temps.
+function joinMails(old, r){
+  if (!old || r.partial || !old.ews !== !r.ews) return r;
+  const now = new Set(r.list.map(m => m.uid)), was = new Set(old.list.map(m => m.uid));
+  return r.total - old.total === r.list.filter(m => !was.has(m.uid)).length ? {...r, end:old.end, list:[...r.list, ...old.list.filter(m => !now.has(m.uid))]} : r;
+}
+const leftMails = d => d.end ? 0 : Math.max(0, d.total - d.list.length);
+function moreMails(all){
+  if (!account || !data.mails || loading.mails) return;
+  loading.mails = true; gathering = all ? 'all' : 'page'; softRender();
+  const run = async () => {
+    try {
+      do {
+        const r = await mailPage(data.mails.list.length); if (!account || !data.mails) return;
+        if (!r.ews !== !data.mails.ews) throw new Error('La connexion aux mails a changé. Touche Actualiser puis réessaie.');
+        const have = new Set(data.mails.list.map(m => m.uid)), add = r.list.filter(m => !have.has(m.uid));
+        if (!add.length && r.partial) throw new Error('Le serveur de mails n’a pas tout envoyé. Réessaie.');
+        data.mails = {...data.mails, total:r.total, unseen:r.unseen, end:!add.length, list:[...data.mails.list, ...add]};
+ softRender();
+      } while (all && leftMails(data.mails));
+    } catch (e) { if (e.code === 'login') forget(); notify(e.message); }
+    finally { loading.mails = false; gathering = ''; if (data.mails) keepMails(); softRender(); }
+  };
+  const p = run(); pending.add(p); p.finally(() => pending.delete(p));
+}
+function mailFoot(d){
+  const left = leftMails(d), off = loading.mails ? ' disabled' : '';
+  if (gathering) return '<p class="status" role="status">Chargement… ' + d.list.length + ' mails sur ' + d.total + '</p>';
+  return left ? '<div class="actions"><button class="btn soft" data-action="moreMails"' + off + '>Charger plus</button><button class="btn soft" data-action="allMails"' + off + '>Tout charger (' + left + ' restants)</button></div>' : d.list.length ? '<p class="status">Tous tes mails sont affichés.</p>' : '';
+}
 function mailsScreen(){
   if (!account) return guard('Mails', 'Boîte étudiante');
-  const d = data.mails;
-  return header('Mails', d ? (d.unseen ? d.unseen + (d.unseen > 1 ? ' non lus' : ' non lu') : 'Tout est lu') : 'Boîte étudiante') + '<section class="card">' + state('mails') + (d ? (d.list.length ? d.list.map(m => '<button class="mailrow' + (m.seen ? '' : ' unread') + '" data-mail="' + m.uid + '" style="--hue:' + hue(m.name || m.mail) + '"><span class="letter">' + esc((m.name || m.mail || '?').charAt(0).toUpperCase()) + '</span><span class="mailtext"><strong>' + esc(m.name || m.mail) + '</strong><span>' + esc(m.subject || '(sans objet)') + '</span></span><time class="small muted">' + shortDate(m.at) + '</time></button>').join('') : '<p class="empty muted">Boîte de réception vide.</p>') : '') + '</section>' + stamp('mails');
+  const d = data.mails, n = unread();
+  return header('Mails', d ? (n ? n + (n > 1 ? ' non lus' : ' non lu') : 'Tout est lu') : 'Boîte étudiante') + '<section class="card">' + state('mails') + (d ? (d.list.length ? d.list.map(m => '<button class="mailrow' + (isRead(m) ? '' : ' unread') + '" data-mail="' + m.uid + '" style="--hue:' + hue(m.name || m.mail) + '"><span class="letter">' + esc((m.name || m.mail || '?').charAt(0).toUpperCase()) + '</span><span class="mailtext"><strong>' + esc(m.name || m.mail) + '</strong><span>' + esc(m.subject || '(sans objet)') + '</span></span><time class="small muted">' + shortDate(m.at) + '</time></button>').join('') : '<p class="empty muted">Boîte de réception vide.</p>') + (d.partial ? '<p class="small muted mt">Liste incomplète : le serveur n’a pas tout envoyé.</p>' : '') + mailFoot(d) + (d.odd ? '<p class="small muted mt">Dates manquantes, à signaler : ' + esc(d.odd) + '</p>' : '') : '') + '</section>' + stamp('mails');
 }
 let sheetTurn = 0;
 function sheet(title, sub, body){ $('sheetTitle').textContent = title; $('sheetSub').textContent = sub || ''; $('sheetBody').innerHTML = body; if (!$('sheet').open) $('sheet').showModal(); $('sheet').scrollTop = 0; return ++sheetTurn; }
 const SKEL = '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
 const size = n => n > 1e6 ? nf(Math.round(n / 1e5) / 10) + ' Mo' : Math.max(1, Math.round(n / 1e3)) + ' ko';
 async function openMail(uid){
-  const m = data.mails.list.find(x => x.uid === uid); if (!m) return;
-  const turn = sheet(m.subject || '(sans objet)', (m.name || m.mail) + ' · ' + longDay(m.at) + ' à ' + hm(m.at), SKEL);
+  const m = data.mails.list.find(x => String(x.uid) === String(uid)); if (!m) return;
+  const turn = sheet(m.subject || '(sans objet)', (m.name || m.mail) + fullDate(m.at), SKEL);
   try {
-    const r = await api('mail', {uid}); if (turn !== sheetTurn) return;
-    const t = r.text ? toText(toBytes(r.text.raw, r.text.enc), r.text.charset) : '';
-    openFiles = r.files.map(f => ({name:words(f.name) || 'Pièce jointe', type:f.type, how:f.enc, ep:'part', body:{uid, part:f.part}}));
-    $('sheetBody').innerHTML = '<div class="mailbody">' + (r.text ? (r.text.type === 'text/html' ? safeHtml(t) : plainHtml(t)) : '<p class="muted">Ce mail ne contient pas de texte.</p>') + '</div>' + r.files.map((f, i) => fileRow(openFiles[i].name, size(f.enc === 'base64' ? f.size * .73 : f.size), i)).join('');
+    const r = await api('mail', {uid});
+    if (!isRead(m)) { opened.add(String(m.uid)); write('opened', [...opened]); softRender(); }
+    if (turn !== sheetTurn) return;
+    if (!m.at && r.at) $('sheetSub').textContent = (m.name || m.mail) + fullDate(r.at);
+    const t = r.text ? r.ews ? r.text.raw : toText(toBytes(r.text.raw, r.text.enc), r.text.charset) : '';
+    openFiles = r.files.map(f => ({name:(r.ews ? f.name : words(f.name)) || 'Pièce jointe', type:f.type, how:f.enc, ep:'part', body:{uid, part:f.part}}));
+    $('sheetBody').innerHTML = '<div class="mailbody">' + (r.text ? (r.text.type === 'text/html' ? safeHtml(t) : plainHtml(t)) : '<p class="muted">Ce mail ne contient pas de texte.</p>') + '</div>' + r.files.map((f, i) => fileRow(openFiles[i].name, size(f.enc === 'base64' && !r.ews ? f.size * .73 : f.size), i)).join('');
   } catch (e) { if (turn === sheetTurn) $('sheetBody').innerHTML = '<p class="error">' + esc(e.message) + '</p>'; }
 }
 let openFiles = [], ready = null;
@@ -448,12 +522,13 @@ const place = t => { const i = TABS.findIndex(x => x[0] === t); return i < 0 ? T
 function render(enter){
   const v = $('view'), i = place(tab);
   v.innerHTML = SCREENS[tab]();
-  if (enter) { v.classList.remove('enter'); void v.offsetWidth; v.classList.add('enter'); scrollTo(0, 0); }
-  $('nav').querySelectorAll('button').forEach((b, k) => { k === i ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'); const n = TABS[k][0] === 'mails' && data.mails ? data.mails.unseen : TABS[k][0] === 'grades' ? freshKeys().length : 0; if (n) b.dataset.badge = n > 99 ? '99+' : n; else delete b.dataset.badge; });
+  if (enter) { v.classList.remove('enter'); void v.offsetWidth; v.classList.add('enter'); scrollTo(0, 0); still = Date.now() + 620; }
+  else v.classList.remove('enter');
+  $('nav').querySelectorAll('button').forEach((b, k) => { k === i ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'); const n = TABS[k][0] === 'mails' ? unread() : TABS[k][0] === 'grades' ? freshKeys().length : 0; if (n) b.dataset.badge = n > 99 ? '99+' : n; else delete b.dataset.badge; });
   $('nav').querySelector('.bubble').style.transform = 'translateX(' + i * 100 + '%)';
 }
 function softRender(){
-  if (drag || sliding) { setTimeout(softRender, 350); return; }
+  if (drag || sliding || Date.now() < still) { setTimeout(softRender, 350); return; }
   const f = $('icalUrl'); if (f && document.activeElement === f) { draft = f.value; if (!busy) return; }
   render();
 }
@@ -485,6 +560,8 @@ function saveLinks(){ write('links', links); render(); }
 const ACTIONS = {
   openLogin(){ $('loginError').textContent = ''; $('loginPass').value = ''; $('loginDialog').showModal(); },
   refreshAll(){ refreshAll(true); },
+  moreMails(){ moreMails(false); },
+  allMails(){ moreMails(true); },
   async logout(){ if (!confirm('Te déconnecter de ton compte Lyon 1 sur cet appareil ?')) return; try { await logout(); notify('Déconnecté'); } catch (e) { notify('Déconnexion incomplète : ' + e.message); } render(); },
   theme(){ setTheme(isDark() ? 'light' : 'dark'); },
   today(){ pick(day0(new Date()).getTime()); },
@@ -506,8 +583,11 @@ document.addEventListener('click', e => {
   else if (d.shift) shift(+d.shift);
   else if (d.zoom) zoomTo(d.zoom);
   else if (d.load) load(d.load, true);
+  else if (d.grade) { const o = !openGrades.has(d.grade); openGrades[o ? 'add' : 'delete'](d.grade); b.parentNode.classList.toggle('open', o); b.setAttribute('aria-expanded', o); }
+  else if (d.unit) { flips[flips.has(d.unit) ? 'delete' : 'add'](d.unit); const o = unitOpen(d.unit); b.parentNode.classList.toggle('open', o); b.setAttribute('aria-expanded', o); }
+  else if (d.compact) { const was = compact; compact = d.compact === '1'; flips.clear(); write('compact', compact); render(); moveBubble(was ? 0 : 1, '.segbubble', compact ? 0 : 1); }
   else if (d.sem) { semester = d.sem; load('grades', true); }
-  else if (d.mail) openMail(+d.mail);
+  else if (d.mail) openMail(d.mail);
   else if (d.moodle) openCourse(+d.moodle);
   else if (d.file) openFile(+d.file, b);
   else if (d.mascol) { mascolPath = d.mascol; load('mascol', true); }
@@ -590,8 +670,11 @@ const SAMPLE = 'BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20270111T070000Z\r\nD
 async function diagnostic(){
   const res = [], check = (n, ok, d) => res.push((ok ? 'OK' : 'ÉCHEC') + ' | ' + n + ' | ' + d), test = (n, f) => { try { const v = f(); check(n, v === true, v === true ? 'conforme' : JSON.stringify(v)); } catch (e) { check(n, false, e.message); } };
   test('Lecture iCal', () => { const s = parseIcs(SAMPLE)[0]; return s.title === 'Algèbre, CM' && s.place === 'Amphi Test' && s.end - s.start === 72e5 || s; });
-  test('Lecture Tomuss', () => { const g = parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}); const u = g.units[0]; return g.sems.length === 2 && u.title === 'Algèbre 1' && u.items.length === 2 && u.items[0].value === 14.5 && u.items[0].max === 20 && u.items[0].avg === 11.2 || g; });
+  test('Salle changée', () => { const t = Date.now() + 864e5, a = [{title:'A', start:t, place:'X'}, {title:'B', start:t, place:'Y'}]; const r = roomChanges(a, [{title:'A', start:t, place:'Z'}, {title:'B', start:t, place:'Y'}]); return r.length === 1 && r[0].place === 'Z' || r; });
+  test('Lecture Tomuss', () => { const g = parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}); const u = g.units[0]; return g.sems.length === 2 && u.title === 'Algèbre 1' && u.items.length === 1 && u.items[0].rank[0] === 4 && u.items[0].rankGrp[1] === 12 && u.items[0].value === 14.5 && u.items[0].max === 20 && u.items[0].avg === 11.2 || g; });
   test('Lecture mail', () => words('=?utf-8?Q?R=C3=A9union_L1?= =?utf-8?B?IMOgIDE0aA==?=') === 'Réunion L1 à 14h' && imapDate('30-Dec-2026 14:05:11 +0100') === Date.UTC(2026, 11, 30, 13, 5, 11));
+  test('Suite des mails', () => { const m = (...u) => u.map(uid => ({uid})), ids = r => r.list.map(x => x.uid).join(); const old = {ews:true, total:5, list:m(5, 4, 3, 2)}; return ids(joinMails(old, {ews:true, total:6, list:m(6, 5, 4)})) === '6,5,4,3,2' && ids(joinMails(old, {ews:true, total:4, list:m(5, 3)})) === '5,3'; });
+  test('Compteur non lus', () => { const was = data.mails, o = opened; data.mails = {unseen:2, list:[{uid:'a', seen:false}, {uid:'b', seen:false}, {uid:'c', seen:true}]}; opened = new Set(['a', 'c']); const n = unread(); data.mails = was; opened = o; return n === 1 || n; });
   test('Nettoyage HTML', () => { const h = safeHtml('<p onclick="x()">Oui<script>non<\/script><a href="javascript:x()">lien</a><img src=x onerror=x()></p>'); return h === '<p>Ouilien</p>' || h; });
   const refused = async (n, f, code) => { try { await f(); check(n, false, 'accepté'); } catch (e) { check(n, !code || e.code === code, e.message); } };
   await refused('Site extérieur refusé', () => askRelay('https://example.com/a.ics'));
@@ -602,14 +685,14 @@ async function diagnostic(){
   check('Mode hors ligne', 'serviceWorker' in navigator && !!await Promise.race([navigator.serviceWorker.ready, wait(5000)]), 'service worker');
   $('view').innerHTML = header('Diagnostic', 'Ma Doua') + '<section class="card" id="diagdone">' + res.map(r => '<p class="mt small">' + esc(r) + '</p>').join('') + '</section>';
 }
-const TOMUSS_SAMPLE = '[["Login","p1"],["Semesters",{"2026/Automne":"https://tomuss.univ-lyon1.fr/S/2026/Automne","2026/Printemps":"https://tomuss.univ-lyon1.fr/S/2026/Printemps"}],["Grades",[[{"ue":"MAT1","table_title":"Alg\\xc3\\xa8bre 1","masters":[],"line":[[14.5,"x","20261112101500"],["","",""],["Groupe \\x22A\\x22","x","20260910"]],"stats":{"a":{"rank":3,"average":11.2,"mediane":NaN,"nr":30}},"columns":[{"the_id":"a","type":"Note","title":"CC_1","minmax":"[0;20]"},{"the_id":"b","type":"Note","title":"CC2"},{"the_id":"c","type":"Text","title":"Groupe"}]}]]]]';
+const TOMUSS_SAMPLE = '[["Login","p1"],["Semesters",{"2026/Automne":"https://tomuss.univ-lyon1.fr/S/2026/Automne","2026/Printemps":"https://tomuss.univ-lyon1.fr/S/2026/Printemps"}],["Grades",[[{"ue":"MAT1","table_title":"Alg\\xc3\\xa8bre 1","masters":[],"line":[[14.5,"x","20261112101500"],["","",""],["Groupe \\x22A\\x22","x","20260910"]],"stats":{"a":{"rank":3,"rank_grp":1,"nr_in_grp":12,"average":11.2,"mediane":NaN,"nr":30}},"columns":[{"the_id":"a","type":"Note","title":"CC_1","minmax":"[0;20]"},{"the_id":"b","type":"Note","title":"CC2"},{"the_id":"c","type":"Text","title":"Groupe"}]}]]]]';
 // Aperçu avec de fausses données, sans rien enregistrer : /#demo-accueil, /#demo-agenda-week…
 function demo(name){
   write = () => true; const m = monday(new Date()), at = (d, h, min) => new Date(m.getFullYear(), m.getMonth(), m.getDate() + d, h, min || 0).getTime(), c = (title, place, d, h, len) => ({title, place, note:'', start:at(d, h), end:at(d, h) + len * 36e5, all:false});
   events = [-7, 0, 7, 14].flatMap(w => [c('Algèbre CM','Amphi Jordan',w,8,1.5), c('Analyse TD','Braconnier 12',w,10,2), c('Physique CM','Amphi Ampère',w+1,9,2), c('Informatique TP','Nautibus TP3',w+1,14,3), c('Analyse CM','Amphi Jordan',w+2,8,1.5), c('Anglais TD','Quai 43',w+2,18,2), c('Algèbre TD','Braconnier 7',w+3,10,2), c('Sport','Halle Lavoisier',w+3,10,2), c('Informatique CM','Amphi Thémis',w+4,14,1.5)]).sort((a, b) => a.start - b.start);
   ical = 'demo'; synced = Date.now(); account = 'demo';
   data.grades = {...parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}), at:Date.now()}; seen = [];
-  data.mails = {unseen:2, total:3, at:Date.now(), list:[{uid:3,seen:false,at:Date.now()-36e5,subject:'Convocation aux examens de janvier',name:'Scolarité Sciences',mail:'a@b'},{uid:2,seen:false,at:Date.now()-9e7,subject:'Changement de salle pour le TD',name:'Claire Martin',mail:'a@b'},{uid:1,seen:true,at:Date.now()-2e8,subject:'Prêt à rendre bientôt',name:'BU Lyon 1',mail:'a@b'}]};
+  data.mails = {unseen:2, total:250, at:Date.now(), list:[{uid:3,seen:false,at:Date.now()-36e5,subject:'Convocation aux examens de janvier',name:'Scolarité Sciences',mail:'a@b'},{uid:2,seen:false,at:Date.now()-9e7,subject:'Changement de salle pour le TD',name:'Claire Martin',mail:'a@b'},{uid:1,seen:true,at:Date.now()-2e8,subject:'Prêt à rendre bientôt',name:'BU Lyon 1',mail:'a@b'}]};
   data.moodle = {at:Date.now(), courses:[{id:1,name:'Algèbre 1',progress:60},{id:2,name:'Informatique',progress:null}], events:[{name:'Devoir maison 3',course:'Algèbre 1',at:Date.now()+2e8,url:'https://moodle.univ-lyon1.fr/'}]};
   const [, t, z] = name.split('-'); tab = SCREENS[t] ? t : 'home'; if (z) zoom = z; render(true);
 }
@@ -626,8 +709,9 @@ render(true);
 if (start === '#diagnostic') diagnostic();
 else if (start.startsWith('#demo')) demo(start.slice(1));
 else {
-  const fresh = () => { if (ical && Date.now() - synced > 9e5) sync(false); refreshAll(false); };
+  const fresh = () => { if (ical && Date.now() - tried > 6e4) sync(false); refreshAll(false); };
   fresh(); if (tab === 'mascol') load('mascol');
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { if (tab === 'home') softRender(); fresh(); } });
+  setInterval(() => { if (!document.hidden && ical && Date.now() - tried > 3e5) sync(false); }, 30000);
   setInterval(() => { if (tab === 'home' && !document.hidden && !document.querySelector('dialog[open]')) softRender(); }, 30000);
 }
