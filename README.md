@@ -16,6 +16,12 @@ Application web personnelle (PWA) qui regroupe les services universitaires de Ly
 
 Les fichiers en `.txt` gardent le nom qu'ils ont dans le Worker en ligne.
 
+## Mails
+
+- Lecture par EWS, le service web d'Exchange (`mail.univ-lyon1.fr`). IMAP sert de secours.
+- Chargement par 100, du plus récent au plus ancien.
+- Un mail ouvert compte comme lu dans l'application seulement. Rien n'est modifié dans la boîte de la fac.
+
 ## Icônes à ajouter
 
 Les trois icônes ne sont pas encore dans ce dépôt. Elles sont nécessaires pour republier l'application à partir d'ici :
