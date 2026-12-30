@@ -41,8 +41,8 @@
 <p class="error" id="loginError" role="alert"></p>
 <div class="actions"><button class="btn" id="loginGo">Se connecter</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
 </form></dialog>
-<dialog id="sheet" class="sheet"><div class="sheethead"><div><h2 id="sheetTitle"></h2><p class="muted small" id="sheetSub"></p></div><button class="btn soft" data-action="close">Fermer</button></div><div id="sheetBody"></div></dialog>
-<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="sheet" class="sheet"><div class="sheethead"><button class="iconbtn" id="sheetBack" data-action="back" aria-label="Retour" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg></button><div><h2 id="sheetTitle"></h2><p class="muted small" id="sheetSub"></p></div><button class="round" data-action="close" aria-label="Fermer"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button></div><div id="sheetBody"></div></dialog>
+<div id="toast" popover="manual" role="status" aria-live="polite"></div>
 <svg id="lens" width="0" height="0" aria-hidden="true"></svg>
 <script src="/app.js" defer></script>
 </body>
