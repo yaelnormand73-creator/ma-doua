@@ -192,18 +192,22 @@ async function mascol(s, body) {
 
 // ---------- Mails : IMAP en lecture seule (EXAMINE et BODY.PEEK ne modifient rien) ----------
 function lat(b) { let o = ''; for (let i = 0; i < b.length; i += 8192) o += String.fromCharCode.apply(null, b.subarray(i, i + 8192)); return o; }
+const MAILHOSTS = ['accesbv.univ-lyon1.fr'];
 class Imap {
-  constructor() {
-    this.s = connect({ hostname: 'accesbv.univ-lyon1.fr', port: 993 }, { secureTransport: 'on', allowHalfOpen: false });
+  constructor(host) {
+    this.s = connect({ hostname: host, port: 993 }, { secureTransport: 'on', allowHalfOpen: false });
     this.s.closed.catch(() => {});
     this.r = this.s.readable.getReader(); this.w = this.s.writable.getWriter();
     this.b = new Uint8Array(0); this.n = 0;
-    this.t = setTimeout(() => this.end(), 25000);
+    this.ms = 7000;
   }
-  end() { clearTimeout(this.t); try { this.s.close().catch(() => {}); } catch {} }
+  async bye() { try { await Promise.race([this.send('LOGOUT'), new Promise(r => setTimeout(r, 800))]); } catch {} this.end(); }
+  end() { try { this.s.close().catch(() => {}); } catch {} }
   async more() {
-    const { value, done } = await this.r.read();
-    if (done) throw new Fail(504, 'Le serveur de mails a coupé la connexion.');
+    let t;
+    const late = new Promise((_, no) => { t = setTimeout(() => no(new Fail(504, 'délai dépassé')), this.ms); });
+    const { value, done } = await Promise.race([this.r.read(), late]).finally(() => clearTimeout(t));
+    if (done) throw new Fail(504, 'connexion coupée');
     const n = new Uint8Array(this.b.length + value.length); n.set(this.b); n.set(value, this.b.length); this.b = n;
   }
   async line() {
@@ -221,11 +225,11 @@ class Imap {
     }
   }
   send(c) { this.n++; return this.w.write(enc.encode('a' + this.n + ' ' + c + '\r\n')); }
-  async cmd(c) {
+  async cmd(c, soft) {
     await this.send(c); const all = [], tag = 'a' + this.n + ' ';
     for (;;) {
       const r = await this.reply();
-      if (r[0].startsWith(tag)) { if (!r[0].startsWith(tag + 'OK')) { const e = new Fail(502, 'Le serveur de mails a refusé la demande.'); e.no = true; throw e; } return all; }
+      if (r[0].startsWith(tag)) { if (!r[0].startsWith(tag + 'OK')) { if (soft && all.length) { all.cut = true; return all; } const e = new Fail(502, 'Le serveur de mails a refusé la demande (' + r[0].slice(tag.length, tag.length + 90) + ').'); e.no = true; throw e; } return all; }
       all.push(r);
     }
   }
@@ -247,27 +251,55 @@ function tree(parts) {
 }
 const fields = r => { const l = tree(r)[3] || [], o = {}; for (let i = 0; i + 1 < l.length; i += 2) o[String(l[i]).toUpperCase()] = l[i + 1]; return o; };
 async function mailbox(s, work) {
-  let im;
-  try {
-    im = new Imap(); await im.line();
-    const lit = v => '{' + enc.encode(v).length + '+}\r\n' + v;
-    try { await im.cmd('LOGIN ' + lit(s.u) + ' ' + lit(s.p)); }
-    catch (e) { if (e.no) throw new Fail(403, 'Le serveur de mails refuse ton identifiant ou ton mot de passe.', 'mail'); throw e; }
-    return await work(im);
-  } catch (e) { if (im) im.end(); if (e instanceof Fail) throw e; throw new Fail(504, 'Le serveur de mails ne répond pas.'); }
-}
-const mails = s => mailbox(s, async im => {
-  const st = await im.cmd('STATUS INBOX (MESSAGES UNSEEN)');
-  const line = st.map(x => x.join('')).join(' '), total = +(/MESSAGES (\d+)/.exec(line) || [0, 0])[1], unseen = +(/UNSEEN (\d+)/.exec(line) || [0, 0])[1];
-  let list = [];
-  if (total) {
-    await im.cmd('EXAMINE INBOX');
-    list = (await im.cmd('FETCH ' + Math.max(1, total - 39) + ':* (UID FLAGS INTERNALDATE ENVELOPE)')).filter(r => /^\* \d+ FETCH/.test(r[0])).map(fields).filter(f => f.UID && f.ENVELOPE).map(f => {
-      const from = (f.ENVELOPE[2] || [])[0] || [];
-      return { uid: +f.UID, seen: (f.FLAGS || []).includes('\\Seen'), date: f.INTERNALDATE, subject: f.ENVELOPE[1] || '', name: from[0] || '', mail: from[2] ? from[2] + '@' + from[3] : '' };
-    }).reverse();
+  const begin = Date.now(), lit = v => '{' + enc.encode(v).length + '+}\r\n' + v;
+  let last;
+  for (const host of MAILHOSTS) {
+    let im, step = 'connexion';
+    try {
+      im = new Imap(host); await im.line();
+      step = 'identification'; im.ms = 20000;
+      try { await im.cmd('LOGIN ' + lit(s.u) + ' ' + lit(s.p)); }
+      catch (e) { if (e.no) throw new Fail(403, 'Le serveur de mails refuse ton identifiant ou ton mot de passe.', 'mail'); throw e; }
+      step = 'lecture';
+      return await work(im);
+    } catch (e) {
+      if (im) im.end();
+      if (e instanceof Fail && e.status !== 504) throw e;
+      const why = String((e && e.message) || e).slice(0, 80);
+      console.error('mails', step, host, why);
+      last = new Fail(504, 'Le serveur de mails ne répond pas (étape : ' + step + ', ' + why + ').');
+      if (Date.now() - begin > 22000) break;
+    }
   }
-  im.end(); return { unseen, total, list };
+  throw last;
+}
+const PAGE = 100;
+const mails = (s, from) => mailbox(s, async im => {
+  const st = await im.cmd('STATUS INBOX (MESSAGES UNSEEN)');
+  const line = st.map(x => x.join('')).join(' '), unseen = +(/UNSEEN (\d+)/.exec(line) || [0, 0])[1];
+  let total = +(/MESSAGES (\d+)/.exec(line) || [0, 0])[1], partial = false;
+  const list = [], begin = Date.now();
+  if (total) {
+    const ex = /\* (\d+) EXISTS/.exec((await im.cmd('EXAMINE INBOX')).map(x => x.join('')).join('\n'));
+    if (ex) total = +ex[1];
+    // Par paquets de 10, du plus récent au plus ancien : un paquet lent ou abîmé ne fait pas perdre les autres.
+    const high = total - from, low = Math.max(1, high - PAGE + 1);
+    for (let hi = high; hi >= low; hi -= 10) {
+      if (Date.now() - begin > 25000) { partial = true; break; }
+      let rows;
+      try { rows = await im.cmd('FETCH ' + Math.max(low, hi - 9) + ':' + hi + ' (UID FLAGS INTERNALDATE ENVELOPE)', true); }
+      catch (e) { partial = true; if (e.no) continue; if (!list.length) throw e; break; }
+      if (rows.cut) partial = true;
+      list.push(...rows.filter(r => /^\* \d+ FETCH/.test(r[0])).map(r => {
+        try {
+          const f = fields(r); if (!f.UID || !f.ENVELOPE) return null;
+          const who = (f.ENVELOPE[2] || [])[0] || [];
+          return { uid: +f.UID, seen: (f.FLAGS || []).includes('\\Seen'), date: f.INTERNALDATE, sent: String(f.ENVELOPE[0] || ''), subject: String(f.ENVELOPE[1] || ''), name: String(who[0] || ''), mail: who[2] ? who[2] + '@' + who[3] : '' };
+        } catch { partial = true; return null; }
+      }).filter(Boolean).reverse());
+    }
+  }
+  await im.bye(); return { unseen, total, partial, list };
 });
 function parts(node, path, out) {
   if (Array.isArray(node[0])) { node.filter(Array.isArray).every((c, i) => { if (!(Array.isArray(c[0]) || (typeof c[0] === 'string' && typeof c[1] === 'string' && c.length >= 7))) return false; parts(c, path ? path + '.' + (i + 1) : String(i + 1), out); return true; }); return out; }
@@ -289,7 +321,7 @@ const mail = (s, body) => mailbox(s, async im => {
     const b = (await im.cmd('UID FETCH ' + uid + ' (UID BODY.PEEK[' + text.part + ']<0.400000>)')).find(x => /FETCH/.test(x[0]));
     if (b) raw = b.length > 1 ? b[1] : (Object.entries(fields(b)).find(f => f[0].startsWith('BODY['))||[])[1] || '';
   }
-  im.end();
+  await im.bye();
   return { text: text ? { ...text, raw } : null, files: all.filter(p => p !== text && (p.attached || (p.name && !p.type.startsWith('text/')))) };
 });
 const mailFile = (s, body) => mailbox(s, async im => {
@@ -300,7 +332,6 @@ const mailFile = (s, body) => mailbox(s, async im => {
   let l, m; do { l = await im.line(); if (/^a\d+ /.test(l)) throw new Fail(404, 'Pièce jointe introuvable.'); m = /\{(\d+)\}$/.exec(l); } while (!m);
   let left = +m[1];
   if (left > 3e7) throw new Fail(413, 'Cette pièce jointe est trop lourde pour l’appli.');
-  clearTimeout(im.t);
   return new Response(new ReadableStream({
     async pull(c) {
       try {
@@ -313,6 +344,142 @@ const mailFile = (s, body) => mailbox(s, async im => {
   }), { headers: { 'Content-Type': 'application/octet-stream' } });
 });
 
+// ---------- Mails par EWS (service web officiel d'Exchange), en lecture seule ----------
+function md4(m) {
+  const n = m.length, w = new Uint8Array((((n + 8) >> 6) + 1) * 64), v = new DataView(w.buffer); w.set(m); w[n] = 128; v.setUint32(w.length - 8, n * 8, true);
+  const order = [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15], [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]];
+  const turn = [[3, 7, 11, 19], [3, 5, 9, 13], [3, 9, 11, 15]], plus = [0, 0x5a827999, 0x6ed9eba1];
+  const h = [0x67452301, 0xefcdab89 | 0, 0x98badcfe | 0, 0x10325476];
+  for (let o = 0; o < w.length; o += 64) {
+    let [a, b, c, d] = h;
+    for (let r = 0; r < 3; r++) for (let i = 0; i < 16; i++) {
+      const f = r === 0 ? (b & c) | (~b & d) : r === 1 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+      const x = (a + f + v.getInt32(o + order[r][i] * 4, true) + plus[r]) | 0, s = turn[r][i % 4];
+      a = d; d = c; c = b; b = (x << s) | (x >>> (32 - s));
+    }
+    [a, b, c, d].forEach((x, i) => { h[i] = (h[i] + x) | 0; });
+  }
+  const out = new Uint8Array(16), y = new DataView(out.buffer); h.forEach((x, i) => y.setInt32(i * 4, x, true)); return out;
+}
+const join = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+const wide = s => { const o = new Uint8Array(s.length * 2), v = new DataView(o.buffer); for (let i = 0; i < s.length; i++) v.setUint16(i * 2, s.charCodeAt(i), true); return o; };
+const md5 = async x => new Uint8Array(await crypto.subtle.digest('MD5', x));
+async function hmac5(key, msg) { const k = new Uint8Array(64); k.set(key); return md5(join(k.map(x => x ^ 0x5c), await md5(join(k.map(x => x ^ 0x36), msg)))); }
+const ntowf = (u, p, dom) => hmac5(md4(wide(p)), wide(u.toUpperCase() + dom));
+const plain64 = x => btoa(lat(x));
+const HELLO = plain64(join(enc.encode('NTLMSSP\0'), new Uint8Array([1, 0, 0, 0, 5, 0x82, 0x88, 0xa0]), new Uint8Array(16)));
+async function ntlm(challenge, u, p) {
+  const c = Uint8Array.from(atob(challenge), x => x.charCodeAt(0)), v = new DataView(c.buffer);
+  const info = c.slice(v.getUint32(44, true), v.getUint32(44, true) + v.getUint16(40, true)), iv = new DataView(info.buffer);
+  let dom = '', time = null;
+  for (let i = 0; i + 4 <= info.length;) { const id = iv.getUint16(i, true), n = iv.getUint16(i + 2, true), x = info.slice(i + 4, i + 4 + n); if (!id) break; if (id === 2) dom = new TextDecoder('utf-16le').decode(x); if (id === 7) time = x; i += 4 + n; }
+  const stamp = time || (() => { const o = new Uint8Array(8); new DataView(o.buffer).setBigUint64(0, (BigInt(Date.now()) + 11644473600000n) * 10000n, true); return o; })();
+  const key = await ntowf(u, p, dom), server = c.slice(24, 32), mine = crypto.getRandomValues(new Uint8Array(8));
+  const blob = join(new Uint8Array([1, 1, 0, 0, 0, 0, 0, 0]), stamp, mine, new Uint8Array(4), info, new Uint8Array(4));
+  const nt = join(await hmac5(key, join(server, blob)), blob);
+  const lm = time ? new Uint8Array(24) : join(await hmac5(key, join(server, mine)), mine);
+  const body = [lm, nt, wide(dom), wide(u), wide('MADOUA'), new Uint8Array(0)], head = new Uint8Array(64), hv = new DataView(head.buffer);
+  head.set(enc.encode('NTLMSSP\0')); hv.setUint32(8, 3, true);
+  let at = 64; body.forEach((x, i) => { hv.setUint16(12 + i * 8, x.length, true); hv.setUint16(14 + i * 8, x.length, true); hv.setUint32(16 + i * 8, at, true); at += x.length; });
+  hv.setUint32(60, (v.getUint32(20, true) & 0xa0888205) >>> 0, true);
+  return plain64(join(head, ...body));
+}
+const EWSHOST = 'mail.univ-lyon1.fr';
+class Ews {
+  constructor(s) {
+    this.u = s.u; this.p = s.p; this.b = new Uint8Array(0); this.ms = 12000;
+    this.s = connect({ hostname: EWSHOST, port: 443 }, { secureTransport: 'on', allowHalfOpen: false });
+    this.s.closed.catch(() => {}); this.r = this.s.readable.getReader(); this.w = this.s.writable.getWriter();
+  }
+  end() { try { this.s.close().catch(() => {}); } catch {} }
+  async chunk() {
+    let t; const late = new Promise((_, no) => { t = setTimeout(() => no(new Fail(504, 'délai dépassé')), this.ms); });
+    const { value, done } = await Promise.race([this.r.read(), late]).finally(() => clearTimeout(t));
+    if (done) throw new Fail(504, 'connexion coupée'); return value;
+  }
+  async line() { let i; while ((i = this.b.indexOf(10)) < 0) this.b = join(this.b, await this.chunk()); const l = lat(this.b.subarray(0, i)).replace(/\r$/, ''); this.b = this.b.subarray(i + 1); return l; }
+  async take(n, out) { while (n > 0) { if (!this.b.length) this.b = await this.chunk(); const x = this.b.subarray(0, n); this.b = this.b.subarray(x.length); n -= x.length; if (out) out.push(x); } }
+  async post(auth, xml) {
+    const body = enc.encode(xml);
+    await this.w.write(join(enc.encode('POST /EWS/Exchange.asmx HTTP/1.1\r\nHost: ' + EWSHOST + '\r\nUser-Agent: MaDoua/2.0\r\nAccept: text/xml\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: Keep-Alive\r\n' + (auth ? 'Authorization: NTLM ' + auth + '\r\n' : '') + 'Content-Length: ' + body.length + '\r\n\r\n'), body));
+    let status, h;
+    do { status = +(/^HTTP\/1\.\d (\d+)/.exec(await this.line()) || [])[1]; h = []; for (let l; (l = await this.line());) h.push(l); } while (status === 100);
+    const get = n => (h.find(l => l.toLowerCase().startsWith(n + ':')) || '').slice(n.length + 1).trim(), out = [];
+    if (/chunked/i.test(get('transfer-encoding'))) { for (let n; (n = parseInt(await this.line(), 16));) { await this.take(n, out); await this.line(); } while (await this.line()); }
+    else await this.take(+get('content-length') || 0, out);
+    const td = new TextDecoder(); let text = ''; for (const x of out) text += td.decode(x, { stream: true });
+    return { status, text, ntlm: (h.map(l => /^www-authenticate:\s*NTLM\s+(\S+)/i.exec(l)).find(Boolean) || [])[1] };
+  }
+  async call(xml) {
+    const all = '<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types" xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"><s:Header><t:RequestServerVersion Version="Exchange2013"/></s:Header><s:Body>' + xml + '</s:Body></s:Envelope>';
+    let r = this.in ? await this.post('', all) : { status: 401 };
+    if (r.status === 401) {
+      const c = await this.post(HELLO, '');
+      if (!c.ntlm) throw new Fail(502, 'négociation refusée, erreur ' + c.status);
+      r = await this.post(await ntlm(c.ntlm, this.u, this.p), all);
+      if (r.status === 401) throw new Fail(403, 'identification refusée', 'mail');
+      this.in = true;
+    }
+    const why = tagOf(r.text, 'm:MessageText') || tagOf(r.text, 'faultstring');
+    if (r.status !== 200 || /ResponseClass="Error"/.test(r.text)) throw new Fail(502, 'erreur ' + r.status + (why ? ', ' + why.slice(0, 120) : ''));
+    return r.text;
+  }
+}
+const unxml = s => s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e) => { if (e[0] !== '#') return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e.toLowerCase()]; const n = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : +e.slice(1); return n <= 0x10ffff ? String.fromCodePoint(n) : ''; });
+function tagOf(x, name) { const i = x.indexOf('<' + name); if (i < 0) return ''; const a = x.indexOf('>', i); if (x[a - 1] === '/') return ''; const z = x.indexOf('</' + name + '>', a); return z < 0 ? '' : unxml(x.slice(a + 1, z)); }
+const idOf = (x, name) => (new RegExp('<t:' + name + ' Id="([^"]+)"').exec(x) || [])[1] || '';
+const isEws = id => typeof id === 'string' && /^[A-Za-z0-9+\/=_-]{20,1500}$/.test(id) && !/^\d+$/.test(id);
+async function viaEws(s, work) {
+  let c;
+  try { c = new Ews(s); return await work(c); }
+  catch (e) { if (e instanceof Fail) throw e; throw new Fail(504, 'connexion impossible (' + String((e && e.message) || e).slice(0, 60) + ')'); }
+  finally { if (c) c.end(); }
+}
+// Date d'un mail : réception, sinon envoi ou création, sinon n'importe quelle date de l'élément.
+function stampOf(v) {
+  const m = /(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?[.\d]*(Z|[+-]\d\d:?\d\d)?/.exec(v); if (!m || +m[1] < 1990) return 0;
+  const z = /([+-])(\d\d):?(\d\d)/.exec(m[7] || '');
+  return Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0)) - (z ? (z[1] + '1') * (z[2] * 60 + +z[3]) * 60000 : 0);
+}
+const DATES = ['t:DateTimeReceived', 't:DateTimeSent', 't:DateTimeCreated'];
+const whenOf = x => DATES.reduce((at, n) => at || stampOf(tagOf(x, n)), 0);
+const anyDate = x => whenOf(x) || stampOf(x.replace(/<t:Subject>[\s\S]*?<\/t:Subject>/, ''));
+function readList(folder, items) {
+  const odd = items.split(/(?=<t:ItemId )/).slice(1).find(x => !anyDate(x));
+  return {
+    ews: true, partial: false, odd: odd ? [...new Set([...odd.matchAll(/<(t:\w+)/g)].map(m => m[1]))].join(' ').slice(0, 300) + ' | ' + tagOf(odd, DATES[0]).slice(0, 40) : '', unseen: +tagOf(folder, 't:UnreadCount') || 0, total: +tagOf(folder, 't:TotalCount') || 0,
+    list: items.split(/(?=<t:ItemId )/).slice(1).map(x => { const from = tagOf(x, 't:From') ? x.slice(x.indexOf('<t:From>'), x.indexOf('</t:From>')) : ''; return { uid: idOf(x, 'ItemId'), seen: tagOf(x, 't:IsRead') !== 'false', at: anyDate(x), subject: tagOf(x, 't:Subject'), name: tagOf(from, 't:Name'), mail: (tagOf(from, 't:EmailAddress').match(/^[^\s@\/]+@\S+$/) || [''])[0] }; })
+  };
+}
+function readMail(x) {
+  const type = (/<t:Body [^>]*BodyType="(\w+)"/.exec(x) || [])[1], raw = tagOf(x, 't:Body').slice(0, 400000);
+  return {
+    ews: true, at: whenOf(x.slice(0, x.indexOf('<t:Body')) + x.slice(x.indexOf('</t:Body>'))), text: raw ? { type: type === 'HTML' ? 'text/html' : 'text/plain', raw } : null,
+    files: x.split('<t:FileAttachment>').slice(1).map(f => f.split('</t:FileAttachment>')[0]).filter(f => tagOf(f, 't:IsInline') !== 'true').map(f => ({ part: idOf(f, 'AttachmentId'), name: tagOf(f, 't:Name'), type: tagOf(f, 't:ContentType'), size: +tagOf(f, 't:Size') || 0, enc: 'base64' }))
+  };
+}
+const uri = f => '<t:FieldURI FieldURI="' + f + '"/>', INBOX = '<t:DistinguishedFolderId Id="inbox"/>';
+const ewsMails = (s, from) => viaEws(s, async c => readList(
+  await c.call('<m:GetFolder><m:FolderShape><t:BaseShape>Default</t:BaseShape></m:FolderShape><m:FolderIds>' + INBOX + '</m:FolderIds></m:GetFolder>'),
+  await c.call('<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>' + ['item:Subject', 'item:DateTimeReceived', 'item:DateTimeSent', 'item:DateTimeCreated', 'message:IsRead', 'message:From'].map(uri).join('') + '<t:ExtendedFieldURI PropertyTag="0x0E06" PropertyType="SystemTime"/></t:AdditionalProperties></m:ItemShape><m:IndexedPageItemView MaxEntriesReturned="' + PAGE + '" Offset="' + from + '" BasePoint="Beginning"/><m:SortOrder><t:FieldOrder Order="Descending">' + uri('item:DateTimeReceived') + '</t:FieldOrder></m:SortOrder><m:ParentFolderIds>' + INBOX + '</m:ParentFolderIds></m:FindItem>')));
+const plainly = p => p.catch(e => { throw new Fail(e.status === 403 ? 502 : e.status, 'Le serveur de mails n’a pas donné ce contenu (' + e.message + ').'); });
+const ewsMail = (s, id) => plainly(viaEws(s, async c => readMail(await c.call('<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Best</t:BodyType><t:AdditionalProperties>' + uri('item:Attachments') + uri('item:Body') + uri('item:DateTimeReceived') + uri('item:DateTimeSent') + '</t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="' + id + '"/></m:ItemIds></m:GetItem>'))));
+const ewsFile = (s, id) => plainly(viaEws(s, async c => {
+  c.ms = 25000; const x = await c.call('<m:GetAttachment><m:AttachmentIds><t:AttachmentId Id="' + id + '"/></m:AttachmentIds></m:GetAttachment>');
+  const i = x.indexOf('<t:Content>'), z = x.indexOf('</t:Content>', i); if (i < 0 || z < 0) throw new Fail(404, 'pièce jointe introuvable');
+  return new Response(x.slice(i + 11, z), { headers: { 'Content-Type': 'application/octet-stream' } });
+}));
+// EWS d'abord ; IMAP seulement si EWS échoue.
+async function anyMails(s, body) {
+  const from = body.from ? number(body.from) : 0;
+  let first;
+  try { return await ewsMails(s, from); } catch (e) { first = e; console.error('ews', e.status, e.message); }
+  try { return await mails(s, from); }
+  catch (e) { throw new Fail(502, 'Mails indisponibles. Accès web : ' + first.message + '. IMAP : ' + e.message, first.status === 403 || e.status === 403 ? 'mail' : 'error'); }
+}
+const anyMail = (s, body) => isEws(body.uid) ? ewsMail(s, body.uid) : mail(s, body);
+const anyFile = (s, body) => isEws(body.part) ? ewsFile(s, body.part) : mailFile(s, body);
+
 // ---------- Emploi du temps ----------
 async function calendar(body) {
   let url;
@@ -322,7 +489,7 @@ async function calendar(body) {
     const signal = AbortSignal.timeout(15000);
     for (let hop = 0; hop < 4; hop++) {
       if (url.hostname === 'cas.univ-lyon1.fr') throw new Fail(422, 'Cette page demande une connexion : il faut le lien iCal généré par l’export.');
-      const r = await fetch(url, { redirect: 'manual', signal, headers: { Accept: 'text/calendar,*/*' } });
+      const r = await fetch(url, { redirect: 'manual', signal, cache: 'no-store', headers: { Accept: 'text/calendar,*/*' } });
       const to = r.headers.get('Location');
       if (r.status >= 300 && r.status < 400 && to) {
         url = new URL(to, url); if (url.protocol === 'http:') url.protocol = 'https:';
@@ -340,7 +507,7 @@ async function calendar(body) {
 }
 
 // ---------- Entrée ----------
-const SERVICES = { grades, moodle, course, file: moodleFile, mascol, mails, mail, part: mailFile };
+const SERVICES = { grades, moodle, course, file: moodleFile, mascol, mails: anyMails, mail: anyMail, part: anyFile };
 async function api(request, env, name) {
   const headers = new Headers({ ...SAFE, 'Cache-Control': 'no-store' });
   try {
