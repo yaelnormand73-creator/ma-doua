@@ -18,3 +18,19 @@ fallthrough = true
 name = "LIMIT"
 namespace_id = "2601"
 simple = { limit = 5, period = 60 }
+
+[[ratelimits]]
+name = "LIMIT2"
+namespace_id = "2602"
+simple = { limit = 120, period = 60 }
+
+[[d1_databases]]
+binding = "MEM"
+database_name = "ma-doua-memoire"
+database_id = "49ea1b9c-30be-4bb5-98f9-01e8ec961924"
+
+[ai]
+binding = "AI"
+
+[observability]
+enabled = true
