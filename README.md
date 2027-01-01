@@ -6,19 +6,35 @@ Application web personnelle (PWA) qui regroupe les services universitaires de Ly
 
 | Fichier | Rôle |
 |---|---|
-| `src/worker.js` | Relais Cloudflare : connexion à Lyon 1, lecture des services, envoi des pages |
+| `src/worker.js` | Relais Cloudflare : connexion à Lyon 1, lecture des services, notifications, envoi des pages |
 | `src/index.html` | Structure de la page |
-| `src/app.css.txt` | Apparence |
+| `src/app.css.txt` | Apparence et thèmes |
 | `src/app.js.txt` | Fonctionnement de l'application |
-| `src/sw.js.txt` | Mode hors ligne |
+| `src/sw.js.txt` | Mode hors ligne et réception des notifications |
 | `src/manifest.txt` | Installation sur l'écran d'accueil |
 | `src/i180.bin`, `src/i192.bin`, `src/i512.bin` | Icônes (images PNG) |
-| `schema.sql` | Structure de la base de la mémoire |
+| `schema.sql` | Structure de la base : mémoire et notifications |
 | `wrangler.toml` | Configuration Cloudflare (pas encore testée pour publier) |
 
 Les fichiers en `.txt` et `.bin` gardent le nom qu'ils ont dans le Worker en ligne.
 
-Le 1er janvier 2027, les 9 fichiers de `src` étaient identiques à la version en ligne.
+## Fonctions
+
+- **Ma journée** : cours, temps libres, devoirs proches et mails importants.
+- **Simulateur de moyenne** : note nécessaire pour atteindre un objectif. Les coefficients sont à vérifier, Tomuss ne les donne pas toujours.
+- **Thèmes** : 5 ambiances, en clair et en sombre, et une couleur par matière.
+
+## Notifications
+
+- Désactivées par défaut. Elles s'activent dans les Réglages de l'application.
+- Rappel avant un cours, changement d'emploi du temps et résumé du matin.
+- Le lien iCal et les prochains cours sont gardés chiffrés dans la base D1. Ils sont effacés à la déconnexion ou à la désactivation.
+- Une tâche planifiée du Worker, lancée chaque minute, envoie les notifications.
+- Pas d'alerte « nouvelle note » : il faudrait garder la session de la fac sur le serveur.
+
+## Moodle
+
+L'ouverture de l'application sur l'Accueil ne connecte pas Moodle. La connexion se fait à l'usage (onglet Moodle, cours, document ou question à l'IA sur les devoirs), en réutilisant la session si elle est valide.
 
 ## Mails
 

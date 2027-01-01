@@ -32,5 +32,9 @@ database_id = "49ea1b9c-30be-4bb5-98f9-01e8ec961924"
 [ai]
 binding = "AI"
 
+# Tâche planifiée : envoi des notifications de cours.
+[triggers]
+crons = ["* * * * *"]
+
 [observability]
 enabled = true
