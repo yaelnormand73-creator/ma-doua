@@ -21,16 +21,24 @@ Les fichiers en `.txt` et `.bin` gardent le nom qu'ils ont dans le Worker en lig
 ## Fonctions
 
 - **Ma journée** : cours, temps libres, devoirs proches et mails importants.
+- **Recherche unique** : cours, salles, notes, mails, devoirs et liens, depuis l'Accueil, l'onglet Plus ou Ctrl + K sur PC. Elle ne voit que les mails déjà chargés et les documents des cours Moodle déjà ouverts.
 - **Simulateur de moyenne** : note nécessaire pour atteindre un objectif. Les coefficients sont à vérifier, Tomuss ne les donne pas toujours.
 - **Thèmes** : 5 ambiances, en clair et en sombre, et une couleur par matière.
 
 ## Notifications
 
 - Désactivées par défaut. Elles s'activent dans les Réglages de l'application.
-- Rappel avant un cours, changement d'emploi du temps et résumé du matin.
+- Rappel avant un cours, changement d'emploi du temps, résumé du matin et nouvelle note.
 - Le lien iCal et les prochains cours sont gardés chiffrés dans la base D1. Ils sont effacés à la déconnexion ou à la désactivation.
 - Une tâche planifiée du Worker, lancée chaque minute, envoie les notifications.
-- Pas d'alerte « nouvelle note » : il faudrait garder la session de la fac sur le serveur.
+
+### Alerte « nouvelle note »
+
+- Elle indique la matière seulement, jamais la note.
+- Elle lit le flux personnel de Tomuss. Le mot de passe et la session de la fac ne sont pas gardés sur le serveur pour cela : seule la clé du flux y est stockée, chiffrée.
+- Le flux contient les dernières cases remplies, pas toutes les notes. Le nombre affiché dans les Réglages est donc plus petit que le total.
+- Vérification toutes les 30 minutes environ, de 6 h à 22 h. Tomuss attend environ 1 heure après la saisie.
+- Testée avec un faux flux. Il reste à la confirmer avec une vraie nouvelle note.
 
 ## Moodle
 
