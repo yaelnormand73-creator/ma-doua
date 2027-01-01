@@ -12,9 +12,13 @@ Application web personnelle (PWA) qui regroupe les services universitaires de Ly
 | `src/app.js.txt` | Fonctionnement de l'application |
 | `src/sw.js.txt` | Mode hors ligne |
 | `src/manifest.txt` | Installation sur l'écran d'accueil |
+| `src/i180.bin`, `src/i192.bin`, `src/i512.bin` | Icônes (images PNG) |
+| `schema.sql` | Structure de la base de la mémoire |
 | `wrangler.toml` | Configuration Cloudflare (pas encore testée pour publier) |
 
-Les fichiers en `.txt` gardent le nom qu'ils ont dans le Worker en ligne.
+Les fichiers en `.txt` et `.bin` gardent le nom qu'ils ont dans le Worker en ligne.
+
+Le 1er janvier 2027, les 9 fichiers de `src` étaient identiques à la version en ligne.
 
 ## Mails
 
@@ -22,15 +26,10 @@ Les fichiers en `.txt` gardent le nom qu'ils ont dans le Worker en ligne.
 - Chargement par 100, du plus récent au plus ancien.
 - Un mail ouvert compte comme lu dans l'application seulement. Rien n'est modifié dans la boîte de la fac.
 
-## Icônes à ajouter
+## Mémoire
 
-Les trois icônes ne sont pas encore dans ce dépôt. Elles sont nécessaires pour republier l'application à partir d'ici :
-
-| Télécharger | Enregistrer sous |
-|---|---|
-| https://ma-doua.yayou.workers.dev/icon-180.png | `src/i180.bin` |
-| https://ma-doua.yayou.workers.dev/icon-192.png | `src/i192.bin` |
-| https://ma-doua.yayou.workers.dev/icon-512.png | `src/i512.bin` |
+- Désactivée par défaut. Elle s'active dans les Réglages de l'application.
+- Cloudflare Workers AI trie les mails, et la base D1 `ma-doua-memoire` garde le résultat.
 
 ## Sécurité
 
