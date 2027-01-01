@@ -805,7 +805,7 @@ function nextDue(d, now, chk) {
   const at = [now + 864e5];
   if (d.lead) for (const e of d.ev) { const x = e.s - d.lead * 6e4; if (x > now) at.push(x); }
   if (d.morn >= 0) { const x = mornAt(d, now); at.push(x > now ? x : mornAt(d, now + 864e5)); }
-  if (d.ical && d.chg) at.push(Math.max(chk, now + 3e4));
+  if ((d.ical && d.chg) || d.note) at.push(Math.max(chk, now + 3e4));
   return Math.min(...at);
 }
 // Clés d'envoi : créées une seule fois, puis gardées chiffrées dans la base.
@@ -835,12 +835,52 @@ async function pushPost(env, sub, msg) {
   const key = await crypto.subtle.importKey('jwk', k.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']), sign = b64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(head))));
   const body = await pushCrypt(sub, JSON.stringify(msg));
   for (let i = 0; ; i++) {
-    let st = 0; try { const r = await fetch(sub.endpoint, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000), headers: { Authorization: 'vapid t=' + head + '.' + sign + ', k=' + k.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' }, body }); st = r.status; if (r.body) r.body.cancel().catch(() => {}); } catch {}
+    let st = 0; try { const r = await fetch(sub.endpoint, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000), headers: { Authorization: 'vapid t=' + head + '.' + sign + ', k=' + k.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: msg.keep ? '86400' : '3600', Urgency: 'high' }, body }); st = r.status; if (r.body) r.body.cancel().catch(() => {}); } catch {}
     if (i || (st && st < 500)) { if (st < 200 || st > 299) console.error('push', st); return st; }
   }
 }
 async function pushDrop(env, id) { if (!env.MEM || !PUSHID.test(id || '')) return; try { await env.MEM.prepare('DELETE FROM push WHERE id=?').bind(id).run(); } catch (e) { console.error('push drop'); } }
 const calUrl = u => String(u || '').trim().replace(/^(webcals?|http):/i, 'https:');
+// ---------- Alerte « nouvelle note » : flux RSS personnel de Tomuss, lu sans mot de passe ----------
+const plainKey = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function noteClean(body, txt) {
+  const rss = /^[\w-]{8,80}$/.test(body.rss || '') ? body.rss : '';
+  if (!rss || body.note !== true) return { note: false };
+  const ue = Array.isArray(body.ue) ? body.ue.slice(0, 40).filter(Array.isArray).map(x => [txt(x[0], 80), txt(x[1], 80)]) : [];
+  return { note: true, rss, ue, kn: Array.isArray(body.kn) ? body.kn.slice(0, 300).map(k => txt(k, 200)) : [] };
+}
+// En février, mars et avril, des notes d'automne peuvent encore tomber : les deux semestres sont suivis.
+const noteSems = now => { const p = paris(now), y = p.getUTCFullYear(), m = p.getUTCMonth() + 1; return m >= 9 ? [y + '/Automne'] : m === 1 ? [y - 1 + '/Automne'] : m < 5 ? [y + '/Printemps', y - 1 + '/Automne'] : [y + '/Printemps']; };
+// Chaque entrée s'écrit « UE:épreuve:note ». La valeur sert à reconnaître une note, puis elle est oubliée.
+function noteItems(xml, ue) {
+  if (!/<\/rss>\s*$/.test(xml) || /droit de regarder/i.test(xml)) return null;
+  const out = new Map();
+  for (const m of xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/g)) {
+    const t = /<title>([\s\S]*?)<\/title>/.exec(m[1]); if (!t) continue;
+    const l = unxml(t[1].replace(/<!\[CDATA\[|\]\]>/g, '')).split(':').map(x => x.trim());
+    let i = l.length - 1, kind = ''; for (; i > 1; i--) { kind = /^-?\d+(?:[.,]\d+)?\s*(?:$|\/|\(|\[-?[\d.]+;-?[\d.]+\])/.test(l[i]) ? 'n' : /^(?:ABI|ABJ|ABINJ|ABJUS)$/i.test(l[i]) ? 's' : ''; if (kind) break; }
+    const name = l.slice(1, i).join(' '); if (!kind || /^(?:id|groupe|grp|s[ée]q(?:uence)?)$/i.test(name)) continue;
+    const p = plainKey(l[0]), u = ue.find(x => [x[0], x[1]].some(v => plainKey(v) === p)) || ue.find(x => [x[0], x[1]].some(v => { const k = plainKey(v); return k.length > 3 && (p.includes(k) || (p.length > 4 && k.includes(p))); }));
+    const k = (u ? plainKey(u[0]) : p) + '|' + plainKey(name).slice(0, 80) + '|' + kind; out.set(k, { k, ue: u ? u[1] || u[0] : '' });
+  }
+  return [...out.values()];
+}
+// d.gk : épreuves déjà connues, par semestre. La toute première lecture remplit cette liste sans alerter.
+async function pushNotes(d, now) {
+  const was = d.gk || {}, gk = {}, add = []; let ok = 0, n = 0;
+  for (const sem of noteSems(now)) {
+    if (was[sem]) gk[sem] = was[sem];
+    let list = null; try { const r = await fetch(TOMUSS + '/S/' + sem + '/rss/' + d.rss, { headers: { 'User-Agent': UA }, redirect: 'manual', signal: AbortSignal.timeout(9000) }); if (r.status === 200) list = noteItems(await readText(r, 1e6), d.ue); else if (r.body) r.body.cancel().catch(() => {}); } catch {}
+    if (!list) continue; ok++; n += list.length;
+    const old = new Set([...(was[sem] || []), ...d.kn.filter(k => k.startsWith(sem + '|')).map(k => k.slice(sem.length + 1))]);
+    if (was[sem]) add.push(...list.filter(x => !old.has(x.k)));
+    gk[sem] = [...new Set([...(was[sem] || []), ...list.map(x => x.k)])].slice(-400);
+  }
+  if (!ok) throw new Error('flux notes');
+  d.gk = gk; d.gn = n; if (!add.length) return [];
+  const us = [...new Set(add.map(x => x.ue).filter(Boolean))];
+  return [{ title: add.length > 1 ? add.length + ' nouvelles notes' : 'Nouvelle note', body: us.length ? us.slice(0, 3).join(', ') + (us.length > 3 ? '…' : '') : 'Ouvre Ma Doua pour la voir.', tag: 'note' + now, tab: 'grades', keep: 1 }];
+}
 function pushClean(body) {
   const bad = () => new Fail(400, 'Demande invalide.'), s = body.sub || {}; let u, p, a;
   try { u = new URL(s.endpoint); p = unb64(s.p256dh); a = unb64(s.auth); } catch { throw bad(); }
@@ -848,7 +888,7 @@ function pushClean(body) {
   const ical = calUrl(body.ical); if (ical) { let c; try { c = new URL(ical); } catch { throw bad(); } if (!allowed(c) || ical.length > 2000) throw bad(); }
   if (!Array.isArray(body.ev) || body.ev.length > 250 || !Array.isArray(body.hide) || body.hide.length > 200) throw bad();
   const txt = (v, n) => String(v ?? '').slice(0, n), ev = body.ev.map(e => { if (!e || !Number.isFinite(e.s) || !Number.isFinite(e.e)) throw bad(); return { k: txt(e.k, 300), t: txt(e.t, 100), p: txt(e.p, 80), s: e.s, e: e.e, ...(e.m ? { m: 1 } : {}) }; });
-  return { sub: { endpoint: u.href, p256dh: s.p256dh, auth: s.auth }, ical, lead: [5, 10, 15, 30, 60].includes(body.lead) ? body.lead : 0, chg: body.chg === true, morn: Number.isInteger(body.morn) && body.morn >= 0 && body.morn < 1440 ? body.morn : -1, ev, hide: body.hide.map(h => txt(h, 300)) };
+  return { to: ev.length < 220 ? Date.now() + 21 * 864e5 : Math.max(...ev.map(e => e.s)), sub: { endpoint: u.href, p256dh: s.p256dh, auth: s.auth }, ...noteClean(body, txt), ical, lead: [5, 10, 15, 30, 60].includes(body.lead) ? body.lead : 0, chg: body.chg === true, morn: Number.isInteger(body.morn) && body.morn >= 0 && body.morn < 1440 ? body.morn : -1, ev, hide: body.hide.map(h => txt(h, 300)) };
 }
 async function pushApi(env, u, name, body) {
   if (!env.MEM) throw new Fail(503, 'Les notifications ne sont pas installées.', 'push');
@@ -857,10 +897,14 @@ async function pushApi(env, u, name, body) {
     if (name === 'push-key') return { key: (await pushKeys(env)).pub };
     if (name === 'push-save') {
       const d = pushClean(body), id = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(me + '|' + d.sub.endpoint)))).slice(0, 32);
-      const old = await db.prepare('SELECT last,chk FROM push WHERE id=?').bind(id).first(), last = old ? old.last : now, chk = old ? old.chk : now + 18e5;
+      const old = await db.prepare('SELECT last,chk,blob FROM push WHERE id=?').bind(id).first(), last = old ? old.last : now, chk = old ? old.chk : now + 18e5;
+      if (d.note) {
+        const p = old && await unseal(env, 'push|' + id, old.blob); if (p && p.rss === d.rss && p.gk) { d.gk = p.gk; d.gn = p.gn; }
+        if (!d.gk) try { await pushNotes(d, now); } catch {}
+      }
       if (!old && (await db.prepare('SELECT COUNT(*) n FROM push WHERE owner=?').bind(me).first()).n >= 8) await db.prepare('DELETE FROM push WHERE id=(SELECT id FROM push WHERE owner=? ORDER BY upd LIMIT 1)').bind(me).run();
       await db.prepare('INSERT INTO push(id,owner,due,last,chk,upd,blob) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET due=excluded.due, upd=excluded.upd, blob=excluded.blob').bind(id, me, nextDue(d, last, chk), last, chk, now, await seal(env, 'push|' + id, d)).run();
-      return { id };
+      return { id, ...(d.note ? { notes: d.gk ? d.gn : -1 } : {}) };
     }
     if (!PUSHID.test(body.id || '')) throw new Fail(400, 'Demande invalide.');
     if (name === 'push-off') { await db.prepare('DELETE FROM push WHERE id=? AND owner=?').bind(body.id, me).run(); return { ok: true }; }
@@ -901,13 +945,19 @@ function pushDiff(d, list, now, to) {
   // Beaucoup de cours disparus d'un coup : plutôt un calendrier incomplet, donc on garde tout sans alerter.
   if (gone.length > 3 && gone.length > looked / 2) keep.push(...gone);
   else for (const e of gone) msgs.push(['Cours retiré', e.t + ', ' + dayName(e.s, now) + ' à ' + clock(e.s) + ', n’est plus dans l’emploi du temps.']);
-  for (const x of list) if (!used.has(x) && x.s > now && !known.has(x.u) && !known.has(x.s + '|' + x.t)) { keep.push({ k: x.u, t: x.t.slice(0, 100), p: x.p, s: x.s, e: x.e }); msgs.push(['Cours ajouté', x.t.slice(0, 100) + ', ' + dayName(x.s, now) + ' à ' + clock(x.s) + (x.p ? ', ' + x.p : '')]); }
-  d.ev = keep.sort((a, b) => a.s - b.s).slice(0, 250);
+  for (const x of list) if (!used.has(x) && x.s > now && !known.has(x.u) && !known.has(x.s + '|' + x.t)) { keep.push({ k: x.u, t: x.t.slice(0, 100), p: x.p, s: x.s, e: x.e }); if (x.s < d.to) msgs.push(['Cours ajouté', x.t.slice(0, 100) + ', ' + dayName(x.s, now) + ' à ' + clock(x.s) + (x.p ? ', ' + x.p : '')]); }
+  // d.to : date jusqu'où les cours étaient déjà connus. Au-delà, un cours qui entre dans la période n'est pas un ajout.
+  d.to = Math.max(d.to, to); d.ev = keep.sort((a, b) => a.s - b.s).slice(0, 250);
   return msgs.length > 1 ? [{ title: msgs.length + ' changements dans ton emploi du temps', body: msgs.slice(0, 3).map(m => m.join(' : ')).join('\n'), tag: 'edt' + now }] : msgs.map(m => ({ title: m[0], body: m[1], tag: 'edt' + now }));
 }
-async function pushChanges(d, now) {
+async function pushChanges(d, now, upd) {
+  d.to = d.to || upd + 21 * 864e5;
   const text = await (await calendar({ url: d.ical })).text(), to = now + 14 * 864e5; if (!/END:VCALENDAR\s*$/.test(text.slice(-200))) return [];
-  const list = nearEvents(text, now, to); return list.length ? pushDiff(d, list, now, to) : [];
+  const list = nearEvents(text, now, to), count = new Map();
+  // Sans identifiant unique, un cours est reconnu par son heure et son titre.
+  for (const x of list) count.set(x.u, (count.get(x.u) || 0) + 1);
+  for (const x of list) if (x.u === 'u|' || count.get(x.u) > 1) x.u = x.s + '|' + x.t;
+  return list.length ? pushDiff(d, list, now, to) : [];
 }
 function pushTimed(d, last, now) {
   const out = [];
@@ -923,7 +973,12 @@ async function pushTick(env, now) {
     try {
       const d = await unseal(env, 'push|' + r.id, r.blob); if (!d) { await pushDrop(env, r.id); continue; }
       let out = [], chk = r.chk, blob = r.blob;
-      if (d.ical && d.chg && chk <= now && !read) { read = true; chk = nextCheck(now); try { out = await pushChanges(d, now); blob = await seal(env, 'push|' + r.id, d); } catch (e) { console.error('push edt', String((e && e.message) || e).slice(0, 80)); } }
+      if (((d.ical && d.chg) || d.note) && chk <= now && !read) {
+        read = true; chk = nextCheck(now);
+        if (d.ical && d.chg) try { out = (await pushChanges(d, now, r.upd)).map(m => ({ ...m, keep: 1 })); } catch (e) { console.error('push edt', String((e && e.message) || e).slice(0, 80)); }
+        if (d.note) try { out.push(...await pushNotes(d, now)); } catch (e) { console.error('push notes', String((e && e.message) || e).slice(0, 80)); }
+        blob = await seal(env, 'push|' + r.id, d);
+      }
       out.push(...pushTimed(d, r.last, now));
       const ok = await db.prepare('UPDATE push SET last=?, chk=?, due=?, blob=? WHERE id=? AND upd=? AND last=?').bind(now, chk, nextDue(d, now, chk), blob, r.id, r.upd, r.last).run(); if (!ok.meta.changes) continue;
       for (const m of out) { const st = await pushPost(env, d.sub, m); if (st === 404 || st === 410) { await pushDrop(env, r.id); break; } }
@@ -937,7 +992,7 @@ const ipOf = r => r.headers.get('CF-Connecting-IP') || 'x';
 // Limite large, comptée par session et par type de demande : le Wi-Fi partagé de la fac ne pénalise personne.
 async function quota(env, key) { if (!env.LIMIT2) return; const { success } = await env.LIMIT2.limit({ key }); if (!success) throw new Fail(429, 'Trop de demandes. Attends une minute.', 'busy'); }
 async function api(request, env, name) {
-  const headers = new Headers({ ...SAFE, 'Cache-Control': 'no-store' });
+  const headers = new Headers({ ...SAFE, 'Cache-Control': 'no-store' }); let live = null;
   try {
     if (request.method !== 'POST') throw new Fail(405, 'Méthode refusée.');
     if (request.headers.get('Origin') !== new URL(request.url).origin) throw new Fail(403, 'Origine refusée.');
@@ -960,7 +1015,7 @@ async function api(request, env, name) {
       const s = await openSession(request, env);
       if (!s) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
       await quota(env, name + '|' + s.g + '|' + s.u);
-      out = await SERVICES[name](s, body);
+      live = s; out = await SERVICES[name](s, body);
       await setSession(env, s, headers);
     } else if (MEMS.includes(name)) {
       const s = await openSession(request, env);
@@ -979,6 +1034,8 @@ async function api(request, env, name) {
     const f = e instanceof Fail ? e : new Fail(500, 'Erreur inattendue du relais.');
     if (f !== e) console.error(name, e && e.name);
     if (f.status === 401) clearSession(headers);
+    // Une session ouverte reste gardée même si la suite échoue : sinon Moodle se reconnecterait et renverrait un mail d'alerte.
+    else if (live) { try { await setSession(env, live, headers); } catch {} }
     return Response.json({ error: f.message, code: f.code }, { status: f.status, headers });
   }
 }
@@ -993,4 +1050,5 @@ export default {
     return new Response(request.method === 'HEAD' ? null : f[0], { headers: { ...SAFE, 'Content-Type': f[1] } });
   }
 };
+
 

@@ -1,4 +1,4 @@
-const V='ma-doua-w1798810000000';
+const V='ma-doua-w1798900000002';
 const NEED=['/','/app.css','/app.js','/manifest.webmanifest'],NICE=['/icon-180.png','/icon-192.png','/icon-512.png'];
 // Chaque fichier est vérifié avant d'être gardé. Une icône manquante n'empêche pas l'installation.
 const put=(c,f)=>fetch(new Request(f,{cache:'reload'})).then(r=>{if(!r.ok||r.redirected)throw new Error(f);return c.put(f,r)});

@@ -8,6 +8,7 @@ moodle:'<path d="m2 9 10-5 10 5-10 5zM6 11v5c3 3 9 3 12 0v-5"/>',
 mascol:'<rect x="4" y="3" width="16" height="18" rx="4"/><path d="M8 8h8M8 12h8M8 16h4"/>',
 file:'<path d="M6 3h8l5 5v13H6zM14 3v5h5"/>',
 refresh:'<path d="M20 11a8 8 0 1 0-2 6m2-12v6h-6"/>',
+search:'<circle cx="11" cy="11" r="6.500"/><path d="m16 16 4.500 4.500"/>',
 home:'<path d="m3 11 9-8 9 8v9a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1z"/>',
 agenda:'<rect x="3" y="5" width="18" height="16" rx="4"/><path d="M8 3v4m8-4v4M3 11h18"/>',
 ai:'<path d="M11 4c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7zM19 16v5m-2.5-2.500h5"/>',plus:'<path d="M12 5v14M5 12h14"/>',send:'<path d="M12 19V5m-6 6 6-6 6 6"/>',
@@ -60,6 +61,7 @@ let account = read('account', '');
 const data = {grades: (g => g && g.v === 3 ? g : null)(read('grades', null)), mails: (m => m && m.v === 2 ? m : null)(read('mails', null)), moodle: read('moodle', null), mascol: null};
 const loading = {}, errors = {}, pending = new Set();
 let opened = new Set(read('opened', [])), gathering = '';
+let rssKey = read('rss', ''), docs = read('docs', {});
 let seen = read('seen', null), semester = '', oldGrades = null, chain = Promise.resolve();
 
 const day0 = d => new Date(d.getFullYear(), d.getMonth(), d.getDate());
@@ -144,7 +146,7 @@ function parseIcs(text){
 async function askRelay(url){
   let r, j;
   try {
-    r = await fetch('/api/calendar', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url})});
+    r = await fetch('/api/calendar', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url}), signal:AbortSignal.timeout(4e4)});
   } catch { throw new Error('Pas de connexion Internet.'); }
   if (r.ok) return r.text();
   try { j = await r.json(); } catch {}
@@ -227,6 +229,7 @@ async function sync(manual, candidate){
 const on = d => { const a = day0(d).getTime(), b = add(d, 1).getTime(); return events.filter(e => e.start < b && e.end > a); };
 // Une journée entière passe devant seulement si aucun cours n'a lieu plus tôt ou le même jour.
 const nextEvent = () => { const now = Date.now(), l = events.filter(e => e.end > now), t = l.find(e => !e.all), d = x => Math.max(day0(new Date(x.start)).getTime(), day0(new Date()).getTime()), a = l.find(e => e.all && (!t || d(e) < d(t))); return a || t; };
+const nb = l => l.length + (l.some(e => e.own) ? l.length > 1 ? ' événements' : ' événement' : ' cours');
 const lastDay = e => day0(new Date(e.end - 1));
 const spanText = e => { const z = lastDay(e), far = z > day0(new Date(e.start)); return e.all ? longDay(e.start) + (far ? ' au ' + longDay(z) : '') + ' · toute la journée' : longDay(e.start) + ' · ' + hm(e.start) + ' – ' + (far ? longDay(e.end) + ' ' : '') + hm(e.end); };
 function hue(s){ let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return 'hsl(' + h + ' 55% 45%)'; }
@@ -248,7 +251,7 @@ function course(e){
 // Moodle et Mascol s'ouvrent dans l'appli quand le compte est connecté ; les autres liens gardent leur site.
 const inside = l => { const u = account && new URL(l.url), p = u && !u.search ? u.pathname.replace(/\/$/, '') : '-'; return !u ? '' : u.hostname === 'moodle.univ-lyon1.fr' && ['', '/my', '/my/courses.php'].includes(p) ? 'moodle' : u.hostname === 'mascol.univ-lyon1.fr' && ['', '/etu'].includes(p) ? 'mascol' : ''; };
 const tile = l => inside(l) ? '<button class="link" data-tab="' + inside(l) + '" style="--hue:' + hue(l.name) + '"><span class="letter">' + esc(l.name.charAt(0).toUpperCase()) + '</span><span>' + esc(l.name) + '</span></button>' : '<a class="link" href="' + esc(l.url) + '" target="_blank" rel="noopener noreferrer" style="--hue:' + hue(l.name) + '"><span class="letter">' + esc(l.name.charAt(0).toUpperCase()) + '</span><span>' + esc(l.name) + '</span></a>';
-const header = (t, s, c) => '<header>' + (tab === 'mascol' && mascolTrail.length ? '<button class="iconbtn back" data-action="mascolBack" aria-label="Retour">' + ico('left') + '</button>' : SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="' + ({memory:'settings', simu:'grades'}[tab] || 'more') + '" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1' + (c ? ' class="' + c + '"' : '') + '>' + esc(t) + '</h1></div>' + corner() + '</header>';
+const header = (t, s, c) => '<header>' + (tab === 'mascol' && mascolTrail.length ? '<button class="iconbtn back" data-action="mascolBack" aria-label="Retour">' + ico('left') + '</button>' : SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="' + ({memory:'settings', simu:'grades'}[tab] || 'more') + '" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1' + (c ? ' class="' + c + '"' : '') + '>' + esc(t) + '</h1></div>' + (tab === 'home' || tab === 'more' ? '<button class="round glass" data-action="search" aria-label="Rechercher">' + ico('search') + '</button>' : '') + corner() + '</header>';
 // Bouton en haut à droite : actualiser sur les pages de services, thème ailleurs.
 function corner(){
   if (tab === 'ai') return ai && chat.length ? '<button class="round glass" data-action="newChat" aria-label="Nouvelle conversation"' + (thinking ? ' disabled' : '') + '>' + ico('edit') + '</button>' : '';
@@ -281,7 +284,7 @@ function home(){
   const last = lastGrades(3);
   const recent = last.length ? '<section class="card"><div class="head"><h2>Dernières notes</h2><button class="textbtn" data-tab="grades">Tout voir</button></div>' + last.map(gradeRow).join('') + '</section>' : '';
   const side = ical || events.length ? dayCard() : '';
-  return header(new Date().getHours() < 18 ? 'Bonjour' : 'Bonsoir', longDay(new Date())) + '<div class="grid">' + top + side + memHome() + pills + recent + '<section' + (recent ? '' : ' class="wide"') + '><div class="head"><h2>Raccourcis</h2><button class="textbtn" data-tab="links">Modifier</button></div><div class="links' + (recent ? ' two' : '') + '">' + links.map(tile).join('') + '</div></section></div>' + status();
+  return header((h => h > 4 && h < 18)(new Date().getHours()) ? 'Bonjour' : 'Bonsoir', longDay(new Date())) + '<div class="grid">' + top + side + memHome() + pills + recent + '<section' + (recent ? '' : ' class="wide"') + '><div class="head"><h2>Raccourcis</h2><button class="textbtn" data-tab="links">Modifier</button></div><div class="links' + (recent ? ' two' : '') + '">' + links.map(tile).join('') + '</div></section></div>' + status();
 }
 
 // ---------- Agenda : jour, semaine, mois ----------
@@ -317,7 +320,7 @@ function monthView(){
   let out = ['L','M','M','J','V','S','D'].map(x => '<span class="mhead">' + x + '</span>').join('');
   for (let i = 0; i < rows * 7; i++) {
     const d = add(first, i), l = on(d);
-    out += '<button class="mday' + (d.getMonth() === m ? '' : ' off') + (d.getTime() === now ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + ', ' + l.length + ' cours"><b>' + d.getDate() + '</b>' + l.slice(0, 3).map(e => '<i style="--hue:' + tint(e.title) + '"><span>' + esc(e.title) + '</span></i>').join('') + (l.length > 3 ? '<em>+' + (l.length - 3) + '</em>' : '') + '</button>';
+    out += '<button class="mday' + (d.getMonth() === m ? '' : ' off') + (d.getTime() === now ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + ', ' + nb(l) + '"><b>' + d.getDate() + '</b>' + l.slice(0, 3).map(e => '<i style="--hue:' + tint(e.title) + '"><span>' + esc(e.title) + '</span></i>').join('') + (l.length > 3 ? '<em>+' + (l.length - 3) + '</em>' : '') + '</button>';
   }
   return '<section class="card monthcard"><div class="month">' + out + '</div></section>';
 }
@@ -325,7 +328,7 @@ function agenda(){
   const first = monday(selected), list = on(selected);
   const last = add(first, 6), span = first.getMonth() === last.getMonth(), month = cap(fmt(selected, {month:'long', year:'numeric'}));
   const label = zoom === 'week' ? (span ? first.getDate() + ' – ' + fmt(last, {day:'numeric', month:'long'}) : fmt(first, {day:'numeric', month:'short'}) + ' – ' + fmt(last, {day:'numeric', month:'short'})) : zoom === 'month' ? month : longDay(selected);
-  const pane = zoom === 'week' ? weekView() : zoom === 'month' ? monthView() : '<section class="card">' + (list.length ? '<h2>' + list.length + ' cours</h2>' : '') + (list.length ? list.map(course).join('') : '<p class="empty muted">Aucun cours ce jour-là.</p>') + '</section>';
+  const pane = zoom === 'week' ? weekView() : zoom === 'month' ? monthView() : '<section class="card">' + (list.length ? '<h2>' + nb(list) + '</h2>' : '') + (list.length ? list.map(course).join('') : '<p class="empty muted">Aucun cours ce jour-là.</p>') + '</section>';
   return header(label, zoom === 'month' ? 'Agenda' : zoom === 'week' ? 'Semaine · ' + (span ? month : cap(fmt(first, {month:'long'})) + ' – ' + fmt(last, {month:'long', year:'numeric'})) : selected.getTime() === day0(new Date()).getTime() ? 'Aujourd’hui · ' + selected.getFullYear() : month, 'date') + '<div class="week"><button class="iconbtn" data-shift="-1" aria-label="Précédent">' + ico('left') + '</button><div class="seg glass" role="group" aria-label="Zoom"><span class="segbubble" style="transform:translateX(' + ZOOMS.indexOf(zoom) * 100 + '%)"></span>' + [['day','Jour'],['week','Semaine'],['month','Mois']].map(z => '<button data-zoom="' + z[0] + '" aria-pressed="' + (zoom === z[0]) + '">' + z[1] + '</button>').join('') + '</div><button class="iconbtn" data-shift="1" aria-label="Suivant">' + ico('right') + '</button></div>' + (zoom === 'day' ? strip() : '') + '<div id="pane">' + (ical || mine.length ? pane : connect()) + '</div><p class="center"><button class="textbtn" data-action="addEvent">Ajouter un événement</button></p>' + (selected.getTime() === day0(new Date()).getTime() ? '' : '<p class="center"><button class="textbtn" data-action="today">Revenir à aujourd’hui</button></p>') + status();
 }
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
@@ -386,17 +389,17 @@ function newSession(){ gen++; for (const c of flights) c.abort(); flights.clear(
 const inTurn = f => navigator.locks && navigator.locks.request ? navigator.locks.request('ma-doua-jar', f) : (line = line.then(f, f));
 const oops = (m, code) => Object.assign(new Error(m), {code});
 async function api(name, body, raw, stop){
-  const mine1 = gen, free = ['login','logout','ai-off'].includes(name), c = new AbortController(), old = () => !free && mine1 !== gen; let r, j = {};
+  const mine1 = gen, free = ['login','logout','ai-off'].includes(name), c = new AbortController(), old = () => !free && mine1 !== gen; let r, j = {}, late = 0, slow = false;
   if (!free) flights.add(c); if (stop) { if (stop.aborted) c.abort(); stop.addEventListener('abort', () => c.abort()); }
   try {
-    const send = () => { if (old()) throw oops('Session terminée.', 'stale'); return fetch('/api/' + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {}), signal:c.signal}); };
+    const send = () => { if (old()) throw oops('Session terminée.', 'stale'); late = setTimeout(() => { slow = true; c.abort(); }, 15e4); return fetch('/api/' + name, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {}), signal:c.signal}); };
     r = await (JARRED.includes(name) ? inTurn(send) : send());
     if (r.ok && !raw) { const v = await r.json(); if (old()) throw oops('Session terminée.', 'stale'); return v; }
     if (!r.ok) { try { j = await r.json(); } catch {} }
   } catch (e) {
     if (old()) throw oops('Session terminée.', 'stale'); if (stop && stop.aborted) throw oops('Réponse arrêtée.', 'stop');
-    throw oops(r ? 'Réponse interrompue. Réessaie.' : 'Pas de connexion Internet.', 'offline');
-  } finally { flights.delete(c); }
+    throw oops(slow ? 'Le relais met trop de temps à répondre. Réessaie.' : r ? 'Réponse interrompue. Réessaie.' : 'Pas de connexion Internet.', 'offline');
+  } finally { clearTimeout(late); flights.delete(c); }
   if (old()) throw oops('Session terminée.', 'stale');
   if (r.ok) return r;
   throw oops(j.error || 'Le relais ne répond pas (erreur ' + r.status + ').', j.code);
@@ -418,7 +421,9 @@ const LOAD = {
     let r = await api('grades', {sem:semester});
     if (r.wait) { await wait(r.wait * 1000); r = await api('grades', {sem:semester}); }
     if (r.wait) throw new Error('Tomuss limite les actualisations. Réessaie dans une minute.');
-    return parseTomuss(r);
+    // La clé du flux de notes est gardée à part : elle ne sert qu'à l'alerte « nouvelle note ».
+    const {rss, ...v} = parseTomuss(r); if (rss && rss !== rssKey && account) { rssKey = rss; write('rss', rss); }
+    return v;
   },
   async mails(){
     const r = joinMails(data.mails, await mailPage(0)), done = new Set(r.list.filter(m => m.seen).map(m => String(m.uid)));
@@ -433,7 +438,7 @@ function load(name, manual){
   if (!account || loading[name]) return Promise.resolve();
   loading[name] = true; softRender(); const g = gen;
   const run = async () => {
-    const want = semester; if (g !== gen) return;
+    let want = semester; if (g !== gen) return;
     try {
       const v = await LOAD[name](); if (g !== gen) return; delete errors[name];
       // Un ancien semestre consulté à la main reste à part : l'accueil et l'IA gardent le semestre en cours.
@@ -443,12 +448,12 @@ function load(name, manual){
       if (name === 'grades') {
         if (!seen) { seen = gradeKeys(); write('seen', seen); }
  else if (!read('statusok', false)) { seen = [...seen, ...marks().filter(m => !m.num).map(m => m.key)]; write('seen', seen); }
-        write('statusok', true);
+        write('statusok', true); pushSoon();
       }
     } catch (e) {
       if (g !== gen || e.code === 'stale') return;
       errors[name] = e;
-      if (name === 'grades' && want && want === semester) semester = '';
+      if (name === 'grades' && want && want === semester) semester = want = '';
       if (name === 'mascol' && data.mascol) mascolPath = data.mascol.path;
       if (e.code === 'login') { forget(); notify(e.message); softRender(); } else if (manual) notify(e.message);
     } finally {
@@ -473,7 +478,8 @@ function forget(){
   newSession(); chat = []; undos = []; mailRefs = []; ['chat','undos','refs'].forEach(k => localStorage.removeItem('ma-doua-' + k)); memForget(); pushForget(); oldGrades = null; mailShow = 100;
   account = ''; opened = new Set(); seen = null; semester = ''; mascolPath = '/etu'; mascolTrail = [];
   for (const n of Object.keys(data)) { data[n] = null; delete errors[n]; }
-  ['account','grades','mails','moodle','seen','opened'].forEach(k => localStorage.removeItem('ma-doua-' + k));
+  rssKey = ''; docs = {};
+  ['account','grades','mails','moodle','seen','opened','rss','docs'].forEach(k => localStorage.removeItem('ma-doua-' + k));
 }
 async function logout(){ sayBye(false); forget(); render(); return flushBye(); }
 const state = (n, empty) => errors[n] ? '<p class="error" role="alert">' + esc(errors[n].message) + '</p>' : data[n] ? (empty || '') : '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
@@ -505,13 +511,15 @@ function parseTomuss(r){
     }).filter(Boolean)
   }));
   const sems = Object.values(get('Semesters') || {}).map(u => { const m = /\/S\/(\d{4}\/[^\/?]+)/.exec(String(u)); return m && decodeURIComponent(m[1]); }).filter(Boolean);
-  return {v:3, sem:r.sem, sems:[...new Set([r.sem, ...sems])].sort((a, b) => { const k = s => s.slice(0, 4) + (s.includes('Automne') ? 2 : 1); return k(b).localeCompare(k(a)); }), units};
+  return {rss:/^[\w-]{8,80}$/.test(get('RSS') || '') ? String(get('RSS')) : '', v:3, sem:r.sem, sems:[...new Set([r.sem, ...sems])].sort((a, b) => { const k = s => s.slice(0, 4) + (s.includes('Automne') ? 2 : 1); return k(b).localeCompare(k(a)); }), units};
 }
 // Suivis : les notes chiffrées et les statuts courts (ABI, ABJ…) des colonnes de notes.
 const follow = i => i.num || (/^(note|moy)$/.test(i.type || '') && String(i.value).length <= 12);
-const withKey = (i, sem, u) => ({...i, unit:u.title, key:[sem, u.code, i.id || i.name, i.name, i.value].join('|'), old:[sem, u.code, i.name, i.value].join('|')});
+const withKey = (i, sem, u) => ({...i, unit:u.title, sid:[sem, u.code, i.id || i.name].join('|'), key:[sem, u.code, i.id || i.name, i.name, i.value].join('|'), old:[sem, u.code, i.name, i.value].join('|')});
 const marks = () => data.grades ? data.grades.units.flatMap(u => u.items.filter(follow).map(i => withKey(i, data.grades.sem, u))) : [];
-const known = m => !seen || seen.includes(m.key) || seen.includes(m.old);
+// Une note reste « vue » même si sa valeur ou son nom est corrigé ensuite. Seul un statut (ABI…) remplacé par une vraie note redevient nouveau.
+const numKey = k => { const v = k.slice(k.lastIndexOf('|') + 1).trim(); return v !== '' && Number.isFinite(Number(v)); };
+const known = m => !seen || seen.includes(m.key) || seen.includes(m.old) || seen.some(k => k.startsWith(m.sid + '|') && (!m.num || numKey(k)));
 const gradeKeys = () => marks().map(m => m.key);
 const freshKeys = () => marks().filter(m => !known(m)).map(m => m.key);
 const lastGrades = n => marks().sort((a, b) => b.date.localeCompare(a.date)).slice(0, n);
@@ -796,7 +804,7 @@ async function moreMails(all){
       data.mails = {...data.mails, total:r.total, unseen:r.unseen, end:!add.length, list:[...data.mails.list, ...add]};
       if ($('mailGo')) $('mailGo').textContent = gatherText();
     } while (all && !mailStop && leftMails(data.mails));
-  } catch (e) { if (g !== gen) return; if (e.code === 'login') forget(); notify(e.message); }
+  } catch (e) { if (g !== gen) return; if (e.code === 'login') { forget(); render(); } notify(e.message); }
   finally { if (g === gen) { loading.mails = false; gathering = ''; if (data.mails) keepMails(); softRender(); } }
 }
 function mailFoot(d){
@@ -897,6 +905,8 @@ async function openCourse(id){
       if (to && to.act) return '<button class="filerow" data-act="' + esc(to.act) + '" data-title="' + esc(name) + '">' + rowIn(kind[0], name, kind[1]) + '</button>';
       return validUrl(m.url) ? '<a class="filerow" href="' + esc(m.url) + '" target="_blank" rel="noopener noreferrer">' + rowIn(kind[0], name, kind[1] + ' · s’ouvre sur Moodle', 'out') + '</a>' : name ? '<p class="note small muted">' + esc(name) + '</p>' : '';
     };
+    // Les documents des cours déjà ouverts restent trouvables dans la recherche.
+    docs[id] = r.sections.flatMap(s => s.items).filter(m => m.name && validUrl(m.url)).slice(0, 150).map(m => ({n:strip2(m.name), k:m.kind, u:m.url, i:m.id})); write('docs', docs);
     const secs = r.sections.filter(s => s.items.length);
     $('sheetBody').innerHTML = (secs.length ? secs.map((s, i) => '<details class="sec"' + (i < 2 ? ' open' : '') + '><summary><span>' + esc(strip2(s.title) || 'Section') + '</span><small>' + s.items.length + '</small>' + ico('down') + '</summary>' + s.items.map(item).join('') + '</details>').join('') : '<p class="empty muted">Ce cours est vide pour le moment.</p>') + site;
   } catch (e) { if (turn === sheetTurn) $('sheetBody').innerHTML = '<p class="error">' + esc(e.message) + '</p>' + site; }
@@ -1214,7 +1224,7 @@ async function memPut(rows){
 }
 function memSoon(){ clearTimeout(memWait); memWait = setTimeout(memRun, 1500); }
 async function memRun(){
-  if (!account || !memReady || !mem.on || demoing) return;
+  if (!account || demoing) return; if (!memReady) { memInit(); return; } if (!mem.on) return;
   if (memBusy) { memSoon(); return; }
   memBusy = 'Mise à jour'; memErr = ''; memTell();
   try {
@@ -1580,7 +1590,7 @@ function dayCard(){
   if (t0.length ? t0.every(e => e.end <= now) : d.getHours() >= 18) { d = add(d, 1); next = true; }
   const all = on(d), l = timed(d), free = []; let end = 0;
   for (const e of l) { if (end && e.start - end >= 27e5 && e.start > now) free.push(hm(end) + ' – ' + hm(e.start) + ' (' + dur(e.start - end) + ')'); end = Math.max(end, e.end); }
-  const line = l.length ? l.length + ' cours, de ' + hm(l[0].start) + ' à ' + hm(end) : next ? 'Pas de cours demain.' : 'Pas de cours aujourd’hui.';
+  const line = l.length ? nb(l) + ', de ' + hm(l[0].start) + ' à ' + hm(end) : next ? 'Pas de cours demain.' : 'Pas de cours aujourd’hui.';
   const lim = add(d, 3).getTime(), due = account && data.moodle && !mem.on ? data.moodle.events.filter(e => e.at > now && e.at < lim).slice(0, 3) : [];
   const post = account && data.mails ? data.mails.list.filter(m => m.seen === false && !isRead(m) && m.at > now - 3 * 864e5 && KEY.test(fold(m.subject || ''))).slice(0, 3) : [];
   const part = (t, h) => '<h3 class="dayh">' + t + '</h3>' + h;
@@ -1635,20 +1645,53 @@ function simType(t){
   document.querySelectorAll('[data-simavg]').forEach(n => { const x = data.grades.units.find(y => simId(y) === n.dataset.simavg); if (x) n.textContent = simAvg(x); }); shown = simScreen();
 }
 
+// ---------- Recherche dans toute l'appli ----------
+const PAGES = [['agenda','Agenda','emploi du temps cours planning'],['grades','Notes','tomuss'],['simu','Simulateur de moyenne','calcul coefficient objectif'],['mails','Mails','messagerie'],['moodle','Moodle','cours devoirs'],['mascol','Mascol','scolarite'],['links','Mes liens','raccourcis'],['settings','Réglages','notifications theme ambiance compte couleur']];
+function findAll(q){
+  const w = norm(q).split(' ').filter(Boolean), now = Date.now(), out = []; if (!w.length) return out;
+  const has = (...t) => { const s = norm(t.join(' ')); return w.every(x => s.includes(x)); }, btn = (at, v, i, n, s) => '<button class="filerow" data-' + at + '="' + esc(v) + '"' + (at === 'act' || at === 'doc' ? ' data-title="' + esc(n) + '"' : '') + '>' + rowIn(i, n, s) + '</button>';
+  const out1 = (u, i, n, s) => '<a class="filerow" href="' + esc(u) + '" target="_blank" rel="noopener noreferrer">' + rowIn(i, n, s, 'out') + '</a>', group = (t, l, n) => { if (l.length) out.push({t, n:l.length, rows:l.slice(0, n)}); };
+  const ev = events.filter(e => has(e.title, e.place, e.note, longDay(e.start))), next = ev.filter(e => e.end > now), past = ev.filter(e => e.end <= now).reverse();
+  group('Cours', [...next, ...past].map(e => btn('course', events.indexOf(e), 'agenda', e.title, (e.end <= now ? 'Passé · ' : '') + spanText(e) + (e.place ? ' · ' + e.place : ''))), 5);
+  group('Notes', marks().filter(m => has(m.name, m.unit)).sort((a, b) => b.date.localeCompare(a.date)).map(m => btn('findgrade', m.key, 'grades', m.name, m.unit + ' · ' + (m.num ? nf(m.value) + (m.max ? '/' + nf(m.max) : '') : m.value))), 5);
+  group('Mails', (data.mails ? data.mails.list : []).filter(m => has(m.subject, m.name, m.mail)).map(m => btn('mail', m.uid, 'mails', m.subject || '(sans objet)', (m.name || m.mail) + fullDate(m.at))), 5);
+  const md = data.moodle || {courses:[], events:[]}, act = (u, i, n, s) => { const to = moodleTo(u); return to && to.act ? btn('act', to.act, i, n, s) : validUrl(u) ? out1(u, i, n, s) : ''; };
+  group('À rendre', md.events.filter(e => has(e.name, e.course)).map(e => act(e.url, 'check', e.name, strip2(e.course || 'Moodle') + fullDate(e.at))).filter(Boolean), 5);
+  group('Cours Moodle', md.courses.filter(c => has(c.name)).map(c => btn('moodle', c.id, 'moodle', strip2(c.name), 'Moodle')), 5);
+  group('Documents', md.courses.flatMap(c => (docs[c.id] || []).filter(d => has(d.n, c.name)).map(d => d.k === 'resource' ? btn('doc', '/mod/resource/view.php?id=' + d.i, 'file', d.n, strip2(c.name)) : act(d.u, 'file', d.n, strip2(c.name)))).filter(Boolean), 6);
+  group('Liens', links.filter(l => has(l.name, l.url)).map(l => inside(l) ? btn('goto', inside(l), 'links', l.name, 'Dans l’appli') : out1(l.url, 'links', l.name, new URL(l.url).hostname)), 5);
+  group('Dans l’appli', PAGES.filter(p => has(p[1], p[2])).map(p => btn('goto', p[0], p[0] === 'simu' ? 'grades' : p[0], p[1], 'Ouvrir')), 4);
+  return out;
+}
+function findPaint(){
+  const q = $('findAll').value, l = findAll(q);
+  $('hits').innerHTML = l.length ? l.map(g => '<section><h3>' + g.t + (g.n > g.rows.length ? '<small>' + g.rows.length + ' sur ' + g.n + '</small>' : '') + '</h3>' + g.rows.join('') + '</section>').join('') : norm(q) ? '<p class="empty muted">Aucun résultat.<br><span class="small">Les mails cherchés sont ceux déjà chargés, et les documents ceux des cours Moodle déjà ouverts dans l’appli.</span></p>' : '<p class="empty muted small">Cours, salle, note, mail, devoir, document ou lien.</p>';
+}
+// Ouvre la matière de la note choisie et amène la note à l'écran.
+function findGrade(k){
+  const u = data.grades && data.grades.units.find(x => x.items.some(i => withKey(i, data.grades.sem, x).key === k)); if (!u) return;
+  $('searchDialog').close(); semester = ''; openGrades.add(k); const c = u.code || u.title; if (!unitOpen(c)) flips[flips.has(c) ? 'delete' : 'add'](c);
+  if (tab === 'grades') render(); else go('grades');
+  const n = [...document.querySelectorAll('[data-grade]')].find(x => x.dataset.grade === k); if (n) n.scrollIntoView({block:'center'});
+}
+
 // ---------- Ambiances et couleurs ----------
 const MOODS = [['ocean','Océan'],['foret','Forêt'],['soleil','Coucher de soleil'],['lavande','Lavande'],['graphite','Graphite']], HUES = [215, 190, 160, 125, 80, 42, 22, 355, 325, 275];
 const moodPick = () => '<p class="lbl">Ambiance</p><div class="moods">' + MOODS.map(m => '<button data-mood="' + m[0] + '" aria-pressed="' + (mood === m[0]) + '"><i class="m-' + m[0] + '"></i>' + m[1] + '</button>').join('') + '</div><p class="small muted mt16">Pour changer la couleur d’une matière, touche un de ses cours.' + (Object.keys(colors).length ? ' <button class="inlink" data-action="tintReset">Couleurs automatiques</button>' : '') + '</p>';
 const colorPick = c => { const v = colors[subj(c.title)]; return '<p class="lbl">Couleur de la matière</p><div class="tints" role="group" aria-label="Couleur de la matière">' + HUES.map((h, i) => '<button data-tint="' + h + '" style="--hue:hsl(' + h + ' 62% 46%)" aria-pressed="' + (v === h) + '" aria-label="Couleur ' + (i + 1) + '"></button>').join('') + '<button class="auto" data-tint="" aria-pressed="' + (v === undefined) + '">Auto</button></div>'; };
 
 // ---------- Notifications ----------
-const PUSH0 = {on:false, id:'', lead:15, chg:true, morn:420};
+const PUSH0 = {on:false, id:'', lead:15, chg:true, morn:420, note:true};
 let push = {...PUSH0, ...read('push', {})}, pushOut = read('pushout', ''), pushWait = 0, pushBusy = false, pushErr = '';
 const pushCan = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
 const onApple = /iPhone|iPad/.test(navigator.userAgent), installed = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 function pushData(){
   const now = Date.now(), lim = now + 21 * 864e5;
   const ev = events.filter(e => !e.all && e.end > now && e.start < lim).slice(0, 220).map(e => { const k = e.own ? '' : e.key || keyOf(e); return {k, t:e.title.slice(0, 100), p:(e.place || '').slice(0, 80), s:e.start, e:e.end, ...(e.own || e.key || (k.startsWith('u|') && k.slice(2).includes('|')) ? {m:1} : {})}; });
-  return {ical, lead:push.lead, chg:!!push.chg, morn:push.morn, ev, hide:Object.keys(patches).filter(k => patches[k].hide).slice(-200)};
+  const us = push.note && rssKey && data.grades ? data.grades.units : [], code = u => String(u.code || u.title).slice(0, 80);
+  // Pour l'alerte « nouvelle note » : noms des matières et des épreuves déjà affichées ici, jamais les notes.
+  const ue = us.slice(0, 40).map(u => [code(u), u.title.slice(0, 80)]), kn = us.flatMap(u => u.items.filter(follow).map(i => data.grades.sem + '|' + norm(code(u)) + '|' + norm(i.name).slice(0, 80) + '|' + (i.num ? 'n' : 's'))).slice(0, 300);
+  return {note:!!push.note && !!rssKey, rss:push.note ? rssKey : '', ue, kn, ical, lead:push.lead, chg:!!push.chg, morn:push.morn, ev, hide:Object.keys(patches).filter(k => patches[k].hide).slice(-200)};
 }
 async function pushSend(force){
   if (!push.on || !account || demoing) return;
@@ -1658,10 +1701,10 @@ async function pushSend(force){
   if (!s) { if (Notification.permission !== 'granted') { pushForget(); softRender(); return; } s = await r.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:vecKey((await api('push-key')).key)}); }
   const j = s.toJSON(), body = {sub:{endpoint:j.endpoint, p256dh:j.keys.p256dh, auth:j.keys.auth}, ...pushData()}, sig = hash(JSON.stringify(body));
   if (!force && sig === read('pushsig', '')) return;
-  push.id = (await api('push-save', body)).id; write('push', push); write('pushsig', sig); pushErr = '';
+  const got = await api('push-save', body); push.id = got.id; push.feed = got.notes; write('push', push); write('pushsig', sig); pushErr = '';
 }
 const vecKey = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
-function pushSoon(force){ if (!push.on || demoing) return; clearTimeout(pushWait); pushWait = setTimeout(() => pushSend(force).catch(e => { pushErr = e.message; if (tab === 'settings') softRender(); }), 1200); }
+function pushSoon(force){ if (!push.on || demoing) return; clearTimeout(pushWait); pushWait = setTimeout(() => pushSend(force).then(() => { if (tab === 'settings') softRender(); }).catch(e => { pushErr = e.message; if (tab === 'settings') softRender(); }), 1200); }
 function pushPrefs(){ write('push', push); render(); pushSoon(true); }
 function pushInit(){ if (push.on && pushCan()) pushSoon(); }
 function pushForget(){ if (push.id) pushOut = push.id; const was = push.on; push = {...push, on:false, id:''}; clearTimeout(pushWait); pushErr = ''; if (demoing) return; write('push', push); localStorage.removeItem('ma-doua-pushsig'); if (was && pushCan()) navigator.serviceWorker.ready.then(r => r.pushManager.getSubscription()).then(s => s && s.unsubscribe()).catch(() => {}); }
@@ -1677,10 +1720,10 @@ async function pushStart(){
 function pushCard(){
   const box = h => '<section class="card"><h2>Notifications</h2>' + h + '</section>', say = t => '<p class="small muted mt">' + t + '</p>';
   if (!pushCan()) return box(say(onApple && !installed() ? 'Sur iPhone, ouvre Ma Doua depuis son icône sur l’écran d’accueil pour activer les notifications.' : 'Ce navigateur ne gère pas les notifications.'));
-  if (!account || (!ical && !mine.length)) return box(say('Connecte ton compte et ajoute ton emploi du temps pour être prévenu de tes cours.'));
+  if (!account || (!ical && !mine.length && !data.grades)) return box(say('Connecte ton compte et ajoute ton emploi du temps pour être prévenu de tes cours.'));
   const err = pushErr ? '<p class="error" role="alert">' + esc(pushErr) + '</p>' : '', opt = (l, v) => l.map(x => '<option value="' + x[0] + '"' + (x[0] === v ? ' selected' : '') + '>' + x[1] + '</option>').join('');
-  if (!push.on) return box(say('Prochain cours, changement de salle et résumé du matin, même appli fermée. Ton lien iCal et tes prochains cours seront gardés chiffrés dans ta base Cloudflare.') + err + '<div class="actions"><button class="btn" data-action="pushOn"' + (pushBusy ? ' disabled' : '') + '>Activer</button></div>');
-  return box('<label>Avant un cours<select id="pushLead">' + opt([[0, 'Jamais'], [5, '5 minutes avant'], [10, '10 minutes avant'], [15, '15 minutes avant'], [30, '30 minutes avant'], [60, '1 heure avant']], push.lead) + '</select></label><label>Résumé du matin<select id="pushMorn">' + opt([[-1, 'Jamais'], [360, 'À 6 h'], [390, 'À 6 h 30'], [420, 'À 7 h'], [450, 'À 7 h 30'], [480, 'À 8 h']], push.morn) + '</select></label><div class="chips wrap mt16"><button data-pushpref="chg" class="' + (push.chg ? 'on' : '') + '" aria-pressed="' + !!push.chg + '">Changements d’emploi du temps</button></div>' + say('L’emploi du temps est vérifié toutes les 30 minutes environ, de 6 h à 22 h.') + err + '<div class="actions"><button class="btn soft" data-action="pushTest"' + (push.id ? '' : ' disabled') + '>Tester</button><button class="btn danger" data-action="pushOff">Désactiver</button></div>');
+  if (!push.on) return box(say('Prochain cours, changement de salle, nouvelle note et résumé du matin, même appli fermée. Ton lien iCal, tes prochains cours et la clé de ton flux de notes seront gardés chiffrés dans ta base Cloudflare.') + err + '<div class="actions"><button class="btn" data-action="pushOn"' + (pushBusy ? ' disabled' : '') + '>Activer</button></div>');
+  return box('<label>Avant un cours<select id="pushLead">' + opt([[0, 'Jamais'], [5, '5 minutes avant'], [10, '10 minutes avant'], [15, '15 minutes avant'], [30, '30 minutes avant'], [60, '1 heure avant']], push.lead) + '</select></label><label>Résumé du matin<select id="pushMorn">' + opt([[-1, 'Jamais'], [360, 'À 6 h'], [390, 'À 6 h 30'], [420, 'À 7 h'], [450, 'À 7 h 30'], [480, 'À 8 h']], push.morn) + '</select></label><div class="chips wrap mt16"><button data-pushpref="chg" class="' + (push.chg ? 'on' : '') + '" aria-pressed="' + !!push.chg + '">Changements d’emploi du temps</button><button data-pushpref="note" class="' + (push.note ? 'on' : '') + '" aria-pressed="' + !!push.note + '">Nouvelles notes</button></div>' + say('Vérification toutes les 30 minutes environ, de 6 h à 22 h.') + (push.note ? say('Alerte de note : la matière seulement, jamais la note. Tomuss la signale environ 1 h après la saisie. ' + (!rssKey ? 'Actualise l’onglet Notes pour la mettre en route.' : push.feed >= 0 ? 'Flux Tomuss lu : ' + push.feed + (push.feed > 1 ? ' notes' : ' note') + ' parmi les dernières saisies.' : push.feed === -1 ? 'Le flux Tomuss n’a pas encore pu être lu.' : '')) : '') + err + '<div class="actions"><button class="btn soft" data-action="pushTest"' + (push.id ? '' : ' disabled') + '>Tester</button><button class="btn danger" data-action="pushOff">Désactiver</button></div>');
 }
 
 const SCREENS = {ai:aiScreen, home, agenda, grades:gradesScreen, mails:mailsScreen, more, moodle:moodleScreen, mascol:mascolScreen, links:linksScreen, settings, memory:memScreen, simu:simScreen};
@@ -1717,9 +1760,11 @@ function softRender(){
   render();
 }
 const tops = {};
+// Quitter les notes, ou l'appli pendant qu'elles sont affichées, les marque comme vues.
+function markSeen(){ if (tab === 'grades' && data.grades && seen) { seen = [...new Set([...seen, ...gradeKeys()])]; write('seen', seen); } }
 function go(t, back){
   if (t === tab && shown) { scrollTo({top:0, behavior:calm.matches ? 'auto' : 'smooth'}); openMoodle(); return; }
-  if (tab === 'grades' && t !== 'grades' && data.grades && seen) { seen = [...new Set([...seen, ...gradeKeys()])]; write('seen', seen); }
+  if (t !== 'grades') markSeen();
   if (t !== 'moodle') find = ''; if (t !== 'grades') semester = ''; tops[tab] = scrollY;
   const a = place(tab), b = place(t); $('view').style.setProperty('--from', (b === a ? (SUBS.includes(t) ? 1 : -1) : Math.sign(b - a)) * 22 + 'px');
   tab = t; if (!back) history.pushState(null, '', '#' + t); render(true); if (back && tops[t]) scrollTo(0, tops[t]);
@@ -1759,6 +1804,7 @@ const ACTIONS = {
   async ai2Off(){ try { await api('ai-off', {slot:2}); ai2 = null; localStorage.removeItem('ma-doua-ai2'); render(); notify('Analyse par Cloudflare'); } catch (e) { notify(e.message); } },
   aiKey(){ aiSlot = 1; $('aiError').textContent = ''; $('aiKey').value = ''; aiForm(ai ? ai.v : 'gemini'); $('aiDialog').showModal(); },
   async aiOff(){ if (thinking || !confirm('Retirer la clé et effacer la conversation ?')) return; try { await api('ai-off'); } catch (e) { notify('Clé non retirée : ' + e.message); return; } ai = null; chat = []; ['ai','chat'].forEach(k => localStorage.removeItem('ma-doua-' + k)); setTabs(); buildNav(); render(); notify('Assistant retiré'); },
+  search(){ if (document.querySelector('dialog[open]')) return; $('findAll').value = ''; findPaint(); $('searchDialog').showModal(); $('findAll').focus(); },
   newChat(){ if (thinking) return; chat = []; mailRefs = []; write('refs', mailRefs); write('chat', chat); render(true); },
   addEvent(){ openEvent(null); },
   editEvent(){ if (current) openEvent(current); },
@@ -1805,6 +1851,8 @@ document.addEventListener('click', e => {
   if (e.target.nodeName === 'DIALOG') { const r = e.target.getBoundingClientRect(); if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) e.target.close(); return; }
   const b = e.target.closest('button'); if (!b) return; const d = b.dataset;
   if (d.tab) go(d.tab);
+  else if (d.goto) { $('searchDialog').close(); go(d.goto); }
+  else if (d.findgrade) findGrade(d.findgrade);
   else if (d.ask) ask(d.ask);
   else if (d.mailask) mailAsk(d.mailask, d.uid);
   else if (d.mem) memOpen(d.mem);
@@ -1880,7 +1928,7 @@ document.addEventListener('submit', e => {
     links = l; $('importDialog').close(); saveLinks();
   }
 });
-document.addEventListener('input', e => { if (e.target.id === 'courseFind') { find = e.target.value; findCourses(); } else if (e.target.id === 'memFind') { memQ = e.target.value; memPaint(); } else if (e.target.dataset.sim) simType(e.target); });
+document.addEventListener('input', e => { if (e.target.id === 'findAll') findPaint(); else if (e.target.id === 'courseFind') { find = e.target.value; findCourses(); } else if (e.target.id === 'memFind') { memQ = e.target.value; memPaint(); } else if (e.target.dataset.sim) simType(e.target); });
 document.addEventListener('change', e => { if (e.target.id === 'aiWho') { profile = e.target.value.trim().slice(0, 80) || 'étudiant'; write('profile', profile); notify('Profil enregistré'); } else if (e.target.id === 'eventAll') $('eventHours').hidden = e.target.checked; else if (e.target.id === 'eventDay') { if ($('eventLast').value < e.target.value) $('eventLast').value = e.target.value; } else if (e.target.id === 'aiModel') { ai.model = e.target.value; write('ai', ai); notify('Modèle changé'); } else if (e.target.id === 'ai2Model') { ai2.model = e.target.value; write('ai2', ai2); notify('Modèle changé'); } else if (e.target.id === 'aiName') aiForm(e.target.value); else if (e.target.id === 'pushLead') { push.lead = +e.target.value; pushPrefs(); } else if (e.target.id === 'pushMorn') { push.morn = +e.target.value; pushPrefs(); } });
 $('aiKey').addEventListener('input', e => { const v = guessAi(e.target.value.trim()); if (v) aiForm(v); });
 $('aiText').addEventListener('input', e => { e.target.style.height = 'auto'; e.target.style.height = Math.min(132, e.target.scrollHeight) + 'px'; });
@@ -1914,6 +1962,11 @@ $('view').addEventListener('touchend', release); $('view').addEventListener('tou
 document.addEventListener('gesturestart', e => { if (tab === 'agenda') e.preventDefault(); });
 document.addEventListener('keydown', e => { if (tab === 'agenda' && !document.querySelector('dialog[open]') && !/INPUT|TEXTAREA/.test(e.target.nodeName) && !e.altKey && !e.metaKey && !e.ctrlKey) { if (e.key === 'ArrowLeft') shift(-1); if (e.key === 'ArrowRight') shift(1); } });
 
+// Sur PC : Ctrl + K ouvre la recherche.
+document.addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); ACTIONS.search(); } });
+// Un cours modifié depuis la recherche : les résultats suivent.
+$('courseDialog').addEventListener('close', () => { if ($('searchDialog').open) findPaint(); }); $('eventDialog').addEventListener('close', () => { if ($('searchDialog').open) findPaint(); });
+
 // Vraie réfraction du verre : seulement sur Chrome et Edge.
 function lens(){
   if (!navigator.userAgentData || !navigator.userAgentData.brands.some(b => b.brand === 'Chromium')) return;
@@ -1936,6 +1989,7 @@ function demo(name){
   data.grades = {...parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}), at:Date.now()}; seen = []; { const g = (id, name, value) => ({id, type:'note', num:true, name, value, max:20, avg:10.8, med:11, rank:[9, 30], rankGrp:null, date:'20261203', w:1}); data.grades.units.push({code:'PHY1', title:'Physique 1', items:[g('p1', 'CC 1', 9), g('p2', 'TP noté', 13)]}); }
   data.mails = {unseen:2, total:250, at:Date.now(), list:[{uid:3,seen:false,at:Date.now()-36e5,subject:'Convocation aux examens de janvier',name:'Scolarité Sciences',mail:'a@b'},{uid:2,seen:false,at:Date.now()-9e7,subject:'Changement de salle pour le TD',name:'Claire Martin',mail:'a@b'},{uid:1,seen:true,at:Date.now()-2e8,subject:'Prêt à rendre bientôt',name:'BU Lyon 1',mail:'a@b'}]};
   data.moodle = {at:Date.now(), courses:[{id:1,name:'Algèbre 1',progress:60},{id:2,name:'Informatique',progress:null}], events:[{name:'Devoir maison 3',course:'Algèbre 1',at:Date.now()+2e8,url:'https://moodle.univ-lyon1.fr/'}]};
+  docs = {1:[{n:'Chapitre 3 : espaces vectoriels', k:'resource', u:'https://moodle.univ-lyon1.fr/mod/resource/view.php?id=7', i:7}]};
   const [, t, z] = name.split('-'); tab = SCREENS[t] ? t : 'home'; if (z) zoom = z; render(true);
 }
 
@@ -1961,7 +2015,8 @@ if (start.startsWith('#demo')) demo(start.slice(1));
 else {
   flushBye(); const fresh = () => { flushBye(); if (ical && Date.now() - tried > 6e4) sync(false); refreshAll(false); };
   memInit(); pushInit(); fresh(); if (!data.moodle) openMoodle(); if (tab === 'mascol') load('mascol');
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { newDay(); if (tab === 'home' || tab === 'agenda') softRender(); fresh(); } });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) markSeen(); else { newDay(); if (!memReady) memInit(); if (tab === 'home' || tab === 'agenda') softRender(); fresh(); } });
+  addEventListener('online', () => { tried = 0; if (!memReady) memInit(); fresh(); });
   setInterval(() => { if (!document.hidden && ical && Date.now() - tried > 3e5) sync(false); }, 30000);
   setInterval(() => { if (document.hidden) return; newDay(); if ((tab === 'home' || tab === 'agenda') && !document.querySelector('dialog[open]')) softRender(); }, 30000);
 }
