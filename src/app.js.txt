@@ -42,6 +42,7 @@ const cleanLinks = a => Array.isArray(a) ? a.filter(l => l && typeof l.name === 
 let links = cleanLinks(read('links', DEFAULTS)) || DEFAULTS.slice();
 let theme = read('theme', 'auto');
 let ical = read('ical', '');
+let mood = read('mood', 'ocean'), colors = read('colors', {});
 // official : cours de la fac. mine : événements perso. patches : cours modifiés ou masqués ici seulement.
 let official = read('events', []), mine = read('mine', []), patches = read('patches', {}), events = [];
 let synced = read('synced', 0);
@@ -51,7 +52,7 @@ let ai = read('ai', null), TABS = [];
 const ALLTABS = [['home','Accueil'],['agenda','Agenda'],['grades','Notes'],['mails','Mails'],['moodle','Moodle'],['more','Plus']];
 function setTabs(){ TABS = ai ? [...ALLTABS.slice(0, -1), ['ai','IA'], ALLTABS[ALLTABS.length - 1]] : ALLTABS; }
 setTabs();
-const SUBS = ['links','settings','memory','mascol'];
+const SUBS = ['links','settings','memory','mascol','simu'];
 let tab = [...TABS.map(t => t[0]), ...SUBS].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home';
 
 // Compte Lyon 1 : le mot de passe n'est jamais gardé ici, seulement l'identifiant affiché.
@@ -167,7 +168,7 @@ function rekey(list){
 merge();
 const hash = s => { let h = 5381; for (const c of s) h = (h * 33 ^ c.codePointAt(0)) >>> 0; return h.toString(36); };
 const evId = e => e.own ? 'p' + e.id : 'f' + hash(e.key || keyOf(e));
-function saveEvents(){ write('mine', mine); write('patches', patches); merge(); softRender(); }
+function saveEvents(){ write('mine', mine); write('patches', patches); merge(); softRender(); pushSoon(); }
 function addEvent(v){ const e = {id:hash(v.title + v.start + Math.random()), title:v.title, place:v.place || '', note:v.note || '', start:v.start, end:v.end, all:!!v.all}; mine.push(e); return e; }
 function changeEvent(e, v){
   if (e.own) { mine = mine.map(x => x.id === e.id ? {...x, ...v} : x); return; }
@@ -214,7 +215,7 @@ async function sync(manual, candidate){
     write('moved', moved);
     if (!candidate) queueEdt(official, list);
     official = list; rekey(list); merge(); synced = Date.now(); syncError = '';
-    write('events', official); write('synced', synced);
+    write('events', official); write('synced', synced); pushSoon();
     if (changes.length) notify(changes.length > 1 ? changes.length + ' salles ont changé' : 'Salle changée : ' + changes[0].title + ' → ' + changes[0].place);
     else if (manual) notify(list.length ? list.length + ' cours chargés' : 'Lien valide, mais aucun cours dedans');
   } catch (err) {
@@ -229,6 +230,10 @@ const nextEvent = () => { const now = Date.now(), l = events.filter(e => e.end >
 const lastDay = e => day0(new Date(e.end - 1));
 const spanText = e => { const z = lastDay(e), far = z > day0(new Date(e.start)); return e.all ? longDay(e.start) + (far ? ' au ' + longDay(z) : '') + ' · toute la journée' : longDay(e.start) + ' · ' + hm(e.start) + ' – ' + (far ? longDay(e.end) + ' ' : '') + hm(e.end); };
 function hue(s){ let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360; return 'hsl(' + h + ' 55% 45%)'; }
+// Couleur d'une matière : CM, TD et TP partagent la même. Un choix fait à la main passe devant.
+const subj = t => { const s = fold(String(t)).replace(/[^a-z0-9]+/g, ' ').trim().replace(/^(cm|td|tp|ctd)\s+(?=\S)/, ''), c = s.replace(/\b(cm|td|tp|ctd|tdo|examen|partiel|controle|colle)\b.*$/, '').trim(); return c || s; };
+const TINT = new Map();
+function tint(t){ let v = TINT.get(t); if (!v) { const k = subj(t); v = Number.isFinite(colors[k]) ? 'hsl(' + colors[k] + ' 62% 46%)' : hue(k); TINT.set(t, v); } return v; }
 function until(e){
   const now = Date.now();
   if (e.all && e.start <= now) return 'Aujourd’hui';
@@ -238,12 +243,12 @@ function until(e){
 }
 function dur(ms){ const m = Math.max(1, Math.ceil(ms / 6e4)); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + String(m % 60).padStart(2, '0') : ''); }
 function course(e){
-  return '<button class="course' + (e.end < Date.now() ? ' past' : '') + '" data-course="' + events.indexOf(e) + '" style="--hue:' + hue(e.title) + '"><time>' + (e.all ? 'Jour' : hm(e.start) + '<span>' + hm(e.end) + '</span>') + '</time><i></i><div><strong>' + esc(e.title) + '</strong><p class="small muted">' + esc(e.place || (e.own ? 'Sans lieu' : 'Salle non indiquée')) + (e.own ? ' <span class="tag soft2">Perso</span>' : e.key ? ' <span class="tag soft2">Modifié</span>' : '') + (e.place && moved[courseKey(e)] === e.place ? ' <span class="tag">Nouvelle salle</span>' : '') + '</p></div></button>';
+  return '<button class="course' + (e.end < Date.now() ? ' past' : '') + '" data-course="' + events.indexOf(e) + '" style="--hue:' + tint(e.title) + '"><time>' + (e.all ? 'Jour' : hm(e.start) + '<span>' + hm(e.end) + '</span>') + '</time><i></i><div><strong>' + esc(e.title) + '</strong><p class="small muted">' + esc(e.place || (e.own ? 'Sans lieu' : 'Salle non indiquée')) + (e.own ? ' <span class="tag soft2">Perso</span>' : e.key ? ' <span class="tag soft2">Modifié</span>' : '') + (e.place && moved[courseKey(e)] === e.place ? ' <span class="tag">Nouvelle salle</span>' : '') + '</p></div></button>';
 }
 // Moodle et Mascol s'ouvrent dans l'appli quand le compte est connecté ; les autres liens gardent leur site.
 const inside = l => { const u = account && new URL(l.url), p = u && !u.search ? u.pathname.replace(/\/$/, '') : '-'; return !u ? '' : u.hostname === 'moodle.univ-lyon1.fr' && ['', '/my', '/my/courses.php'].includes(p) ? 'moodle' : u.hostname === 'mascol.univ-lyon1.fr' && ['', '/etu'].includes(p) ? 'mascol' : ''; };
 const tile = l => inside(l) ? '<button class="link" data-tab="' + inside(l) + '" style="--hue:' + hue(l.name) + '"><span class="letter">' + esc(l.name.charAt(0).toUpperCase()) + '</span><span>' + esc(l.name) + '</span></button>' : '<a class="link" href="' + esc(l.url) + '" target="_blank" rel="noopener noreferrer" style="--hue:' + hue(l.name) + '"><span class="letter">' + esc(l.name.charAt(0).toUpperCase()) + '</span><span>' + esc(l.name) + '</span></a>';
-const header = (t, s, c) => '<header>' + (tab === 'mascol' && mascolTrail.length ? '<button class="iconbtn back" data-action="mascolBack" aria-label="Retour">' + ico('left') + '</button>' : SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="' + (tab === 'memory' ? 'settings' : 'more') + '" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1' + (c ? ' class="' + c + '"' : '') + '>' + esc(t) + '</h1></div>' + corner() + '</header>';
+const header = (t, s, c) => '<header>' + (tab === 'mascol' && mascolTrail.length ? '<button class="iconbtn back" data-action="mascolBack" aria-label="Retour">' + ico('left') + '</button>' : SUBS.includes(tab) ? '<button class="iconbtn back" data-tab="' + ({memory:'settings', simu:'grades'}[tab] || 'more') + '" aria-label="Retour">' + ico('left') + '</button>' : '') + '<div class="titles"><p class="muted">' + esc(s) + '</p><h1' + (c ? ' class="' + c + '"' : '') + '>' + esc(t) + '</h1></div>' + corner() + '</header>';
 // Bouton en haut à droite : actualiser sur les pages de services, thème ailleurs.
 function corner(){
   if (tab === 'ai') return ai && chat.length ? '<button class="round glass" data-action="newChat" aria-label="Nouvelle conversation"' + (thinking ? ' disabled' : '') + '>' + ico('edit') + '</button>' : '';
@@ -275,7 +280,7 @@ function home(){
     : '<section class="card wide">' + askLogin('Notes, mails et Moodle, directement ici') + '</section>';
   const last = lastGrades(3);
   const recent = last.length ? '<section class="card"><div class="head"><h2>Dernières notes</h2><button class="textbtn" data-tab="grades">Tout voir</button></div>' + last.map(gradeRow).join('') + '</section>' : '';
-  const side = ical || events.length ? '<section class="card"><div class="head"><h2>Aujourd’hui</h2><span class="small muted">' + (today.length ? today.length + ' cours' : '') + '</span></div>' + (today.length ? today.map(course).join('') : '<p class="muted">Pas de cours aujourd’hui.</p>') + '</section>' : '';
+  const side = ical || events.length ? dayCard() : '';
   return header(new Date().getHours() < 18 ? 'Bonjour' : 'Bonsoir', longDay(new Date())) + '<div class="grid">' + top + side + memHome() + pills + recent + '<section' + (recent ? '' : ' class="wide"') + '><div class="head"><h2>Raccourcis</h2><button class="textbtn" data-tab="links">Modifier</button></div><div class="links' + (recent ? ' two' : '') + '">' + links.map(tile).join('') + '</div></section></div>' + status();
 }
 
@@ -304,7 +309,7 @@ function weekView(){
   const from = Math.floor(Math.min(8, ...timed.map(x => x[0]))), to = Math.ceil(Math.max(18, ...timed.map(x => x[1]))), span = to - from;
   let hours = '';
   for (let i = from; i <= to; i++) hours += '<span style="top:' + (i - from) / span * 100 + '%">' + i + 'h</span>';
-  return '<section class="card weekcard"><div class="wk" style="--n:' + cols.length + ';--rows:' + span + '"><div></div>' + cols.map(d => '<button class="wkday' + (day0(now).getTime() === d.getTime() ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + '">' + fmt(d, {weekday:'short'}).replace('.', '') + '<b>' + d.getDate() + '</b></button>').join('') + (cols.some(d => on(d).some(e => e.all)) ? '<div></div>' + cols.map(d => '<div class="wkall">' + on(d).filter(e => e.all).map(e => '<button data-course="' + events.indexOf(e) + '" style="--hue:' + hue(e.title) + '">' + esc(e.title) + '</button>').join('') + '</div>').join('') : '') + '<div class="hours">' + hours + '</div>' + cols.map(d => '<div class="col" data-pick="' + d.getTime() + '">' + (day0(now).getTime() === d.getTime() && h(now, d) > from && h(now, d) < to ? '<i class="now" style="top:' + (h(now, d) - from) / span * 100 + '%"></i>' : '') + lanes(on(d).filter(e => !e.all)).map(o => '<button class="ev" data-course="' + events.indexOf(o.e) + '" style="--hue:' + hue(o.e.title) + ';top:' + (h(o.e.start, d) - from) / span * 100 + '%;height:' + (h(o.e.end, d) - h(o.e.start, d)) / span * 100 + '%;left:' + o.c / o.n * 100 + '%;width:' + 100 / o.n + '%"><strong>' + esc(o.e.title) + '</strong><span>' + esc(o.e.place) + '</span></button>').join('') + '</div>').join('') + '</div></section>';
+  return '<section class="card weekcard"><div class="wk" style="--n:' + cols.length + ';--rows:' + span + '"><div></div>' + cols.map(d => '<button class="wkday' + (day0(now).getTime() === d.getTime() ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + '">' + fmt(d, {weekday:'short'}).replace('.', '') + '<b>' + d.getDate() + '</b></button>').join('') + (cols.some(d => on(d).some(e => e.all)) ? '<div></div>' + cols.map(d => '<div class="wkall">' + on(d).filter(e => e.all).map(e => '<button data-course="' + events.indexOf(e) + '" style="--hue:' + tint(e.title) + '">' + esc(e.title) + '</button>').join('') + '</div>').join('') : '') + '<div class="hours">' + hours + '</div>' + cols.map(d => '<div class="col" data-pick="' + d.getTime() + '">' + (day0(now).getTime() === d.getTime() && h(now, d) > from && h(now, d) < to ? '<i class="now" style="top:' + (h(now, d) - from) / span * 100 + '%"></i>' : '') + lanes(on(d).filter(e => !e.all)).map(o => '<button class="ev" data-course="' + events.indexOf(o.e) + '" style="--hue:' + tint(o.e.title) + ';top:' + (h(o.e.start, d) - from) / span * 100 + '%;height:' + (h(o.e.end, d) - h(o.e.start, d)) / span * 100 + '%;left:' + o.c / o.n * 100 + '%;width:' + 100 / o.n + '%"><strong>' + esc(o.e.title) + '</strong><span>' + esc(o.e.place) + '</span></button>').join('') + '</div>').join('') + '</div></section>';
 }
 function monthView(){
   const m = selected.getMonth(), first = monday(new Date(selected.getFullYear(), m, 1)), now = day0(new Date()).getTime();
@@ -312,7 +317,7 @@ function monthView(){
   let out = ['L','M','M','J','V','S','D'].map(x => '<span class="mhead">' + x + '</span>').join('');
   for (let i = 0; i < rows * 7; i++) {
     const d = add(first, i), l = on(d);
-    out += '<button class="mday' + (d.getMonth() === m ? '' : ' off') + (d.getTime() === now ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + ', ' + l.length + ' cours"><b>' + d.getDate() + '</b>' + l.slice(0, 3).map(e => '<i style="--hue:' + hue(e.title) + '"><span>' + esc(e.title) + '</span></i>').join('') + (l.length > 3 ? '<em>+' + (l.length - 3) + '</em>' : '') + '</button>';
+    out += '<button class="mday' + (d.getMonth() === m ? '' : ' off') + (d.getTime() === now ? ' today' : '') + '" data-pick="' + d.getTime() + '" aria-label="' + longDay(d) + ', ' + l.length + ' cours"><b>' + d.getDate() + '</b>' + l.slice(0, 3).map(e => '<i style="--hue:' + tint(e.title) + '"><span>' + esc(e.title) + '</span></i>').join('') + (l.length > 3 ? '<em>+' + (l.length - 3) + '</em>' : '') + '</button>';
   }
   return '<section class="card monthcard"><div class="month">' + out + '</div></section>';
 }
@@ -367,8 +372,8 @@ function settings(){
   const edt = ical
     ? '<p class="small muted mt">Lien enregistré sur cet appareil. ' + official.length + ' cours en mémoire.</p>' + resetBar() + (syncError ? '<p class="error">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn" data-action="sync"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Actualisation…' : 'Actualiser') + '</button><button class="btn danger" data-action="unlink">Retirer le lien</button></div>'
     : '<ol><li>Ouvre ton emploi du temps Lyon 1 sur ordinateur.</li><li>Cherche l’export, puis « Générer URL ».</li><li>Copie le lien et colle-le ici.</li></ol><form id="icalForm" novalidate><label>Lien iCal<input id="icalUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://…univ-lyon1.fr/…" value="' + esc(draft) + '"></label>' + (syncError ? '<p class="error" role="alert">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Vérification…' : 'Connecter') + '</button><a class="btn soft" href="https://edt.univ-lyon1.fr/portal/planning/calendar" target="_blank" rel="noopener noreferrer">Ouvrir l’EDT</a></div></form>';
-  const acc = account ? '<h2>Compte Lyon 1</h2><p class="small muted mt">Connecté avec ' + esc(account) + '.</p><div class="actions"><button class="btn" data-action="refreshAll">Tout actualiser</button><button class="btn danger" data-action="logout">Se déconnecter</button></div>' : askLogin('Compte Lyon 1') + (bye ? '<p class="small muted mt">Déconnexion précédente en attente du réseau.</p>' : '');
-  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + aiCard() + memCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div></section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
+  const acc = account ? '<h2>Compte Lyon 1</h2><p class="small muted mt">Connecté avec ' + esc(account) + '. Moodle se met à jour seulement quand tu ouvres son onglet.</p><div class="actions"><button class="btn" data-action="refreshAll">Actualiser notes et mails</button><button class="btn danger" data-action="logout">Se déconnecter</button></div>' : askLogin('Compte Lyon 1') + (bye ? '<p class="small muted mt">Déconnexion précédente en attente du réseau.</p>' : '');
+  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + pushCard() + aiCard() + memCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div>' + moodPick() + '</section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare. Si tu actives les notifications, ton lien iCal et tes prochains cours y sont aussi gardés, chiffrés, pour te prévenir appli fermée.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
 }
 
 // ---------- Compte et services Lyon 1 ----------
@@ -401,11 +406,11 @@ let byeRun = null;
 function flushBye(){
   if (!bye) return Promise.resolve(true);
   return byeRun = byeRun || (async () => {
-    try { const w = bye; await api('logout', {all:w === 'all'}); if (bye === w) { bye = ''; localStorage.removeItem('ma-doua-bye'); } softRender(); return !bye; }
+    try { const w = bye; await api('logout', {all:w === 'all', push:pushOut}); if (bye === w) { bye = ''; pushOut = ''; localStorage.removeItem('ma-doua-bye'); localStorage.removeItem('ma-doua-pushout'); } softRender(); return !bye; }
     catch { return false; } finally { byeRun = null; }
   })();
 }
-function sayBye(all){ bye = all || bye === 'all' ? 'all' : 'lyon'; try { localStorage.setItem('ma-doua-bye', JSON.stringify(bye)); } catch {} }
+function sayBye(all){ if (push.id) pushOut = push.id; try { localStorage.setItem('ma-doua-pushout', JSON.stringify(pushOut)); } catch {} bye = all || bye === 'all' ? 'all' : 'lyon'; try { localStorage.setItem('ma-doua-bye', JSON.stringify(bye)); } catch {} }
 addEventListener('online', () => { flushBye(); });
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const LOAD = {
@@ -455,14 +460,17 @@ function load(name, manual){
   };
   return name === 'mails' ? run() : (chain = chain.then(run));
 }
+// Moodle n'est pas dans la liste : chaque connexion fait envoyer un mail d'alerte par Moodle.
 function refreshAll(manual){
-  for (const n of ['mails','grades','moodle']) {
+  for (const n of ['mails','grades']) {
     if (!manual && ((data[n] && Date.now() - data[n].at < 6e5) || (errors[n] && errors[n].code === 'mail'))) continue;
     load(n, manual);
   }
 }
+// Moodle ne se charge que si tu ouvres son onglet, au plus une fois toutes les 10 minutes.
+const openMoodle = () => { if (tab === 'moodle' && account && !(data.moodle && Date.now() - data.moodle.at < 6e5)) load('moodle'); };
 function forget(){
-  newSession(); chat = []; undos = []; mailRefs = []; ['chat','undos','refs'].forEach(k => localStorage.removeItem('ma-doua-' + k)); memForget(); oldGrades = null; mailShow = 100;
+  newSession(); chat = []; undos = []; mailRefs = []; ['chat','undos','refs'].forEach(k => localStorage.removeItem('ma-doua-' + k)); memForget(); pushForget(); oldGrades = null; mailShow = 100;
   account = ''; opened = new Set(); seen = null; semester = ''; mascolPath = '/etu'; mascolTrail = [];
   for (const n of Object.keys(data)) { data[n] = null; delete errors[n]; }
   ['account','grades','mails','moodle','seen','opened'].forEach(k => localStorage.removeItem('ma-doua-' + k));
@@ -493,7 +501,7 @@ function parseTomuss(r){
       if (v === null || v === undefined || !String(v).trim() || !MARKS.includes(type) || HIDDEN.test(name)) return null;
       const n = Number(String(v).trim().replace(',', '.')), good = Number.isFinite(n), top = /;\s*(\d+(?:[.,]\d+)?)/.exec(c.minmax || ''), num = x => { const y = parseFloat(String(x ?? '').trim().replace(',', '.')); return Number.isFinite(y) ? y : null; };
       if (!good && type === 'cow') return null;
-      return {id:String(c.the_id || i), type, num:good, name, value:good ? n : String(v).trim().slice(0, 200), max:good && top ? num(top[1]) || 0 : 0, avg:num(st.average), med:num(st.mediane), rank:place2(st.rank, st.nr), rankGrp:place2(st.rank_grp, st.nr_in_grp), date:String(cell[2] || '')};
+      return {id:String(c.the_id || i), type, num:good, name, value:good ? n : String(v).trim().slice(0, 200), max:good && top ? num(top[1]) || 0 : 0, avg:num(st.average), med:num(st.mediane), rank:place2(st.rank, st.nr), rankGrp:place2(st.rank_grp, st.nr_in_grp), date:String(cell[2] || ''), w:/^\s*\+/.test(String(c.weight ?? '')) ? -1 : num(c.weight) || 0};
     }).filter(Boolean)
   }));
   const sems = Object.values(get('Semesters') || {}).map(u => { const m = /\/S\/(\d{4}\/[^\/?]+)/.exec(String(u)); return m && decodeURIComponent(m[1]); }).filter(Boolean);
@@ -526,7 +534,7 @@ function unitCard(u, sem){
 function gradesScreen(){
   if (!account) return guard('Notes', 'Tomuss');
   const d = semester && oldGrades && oldGrades.sem === semester ? oldGrades : data.grades, units = d ? d.units.filter(u => u.items.length) : [];
-  return header('Notes', d ? d.sem.split('/').reverse().join(' ') : 'Tomuss') + (d && d.sems.length > 1 ? '<div class="chips">' + d.sems.map(s => '<button class="' + (s === (semester || d.sem) ? 'on' : '') + '" data-sem="' + esc(s) + '">' + esc(s.split('/').reverse().join(' ')) + '</button>').join('') + '</div>' : '') + (units.length ? '<div class="seg duo glass" role="group" aria-label="Affichage des notes"><span class="segbubble" style="transform:translateX(' + (compact ? 0 : 100) + '%)"></span><button data-compact="1" aria-pressed="' + compact + '">UE seulement</button><button data-compact="0" aria-pressed="' + !compact + '">Toutes les notes</button></div>' : '') + (!d || errors.grades ? '<section class="card">' + state('grades') + '</section>' : '') + (d ? '<div class="stack two mt16">' + (units.length ? units.map(u => unitCard(u, d.sem)).join('') : '<section class="card"><p class="empty muted">Aucune note pour ce semestre.</p></section>') + '</div>' : '') + stamp('grades');
+  return header('Notes', d ? d.sem.split('/').reverse().join(' ') : 'Tomuss') + (d && d.sems.length > 1 ? '<div class="chips">' + d.sems.map(s => '<button class="' + (s === (semester || d.sem) ? 'on' : '') + '" data-sem="' + esc(s) + '">' + esc(s.split('/').reverse().join(' ')) + '</button>').join('') + '</div>' : '') + (units.length ? '<div class="seg duo glass" role="group" aria-label="Affichage des notes"><span class="segbubble" style="transform:translateX(' + (compact ? 0 : 100) + '%)"></span><button data-compact="1" aria-pressed="' + compact + '">UE seulement</button><button data-compact="0" aria-pressed="' + !compact + '">Toutes les notes</button></div>' : '') + (d && data.grades && d === data.grades && d.units.length ? simLink() : '') + (!d || errors.grades ? '<section class="card">' + state('grades') + '</section>' : '') + (d ? '<div class="stack two mt16">' + (units.length ? units.map(u => unitCard(u, d.sem)).join('') : '<section class="card"><p class="empty muted">Aucune note pour ce semestre.</p></section>') + '</div>' : '') + stamp('grades');
 }
 
 // ---------- Mails ----------
@@ -1566,8 +1574,117 @@ function memDemo(){
   souv = new Map([fresh1({cat:'devoir', titre:'Devoir sur les intégrales', mat:'Mathématiques', txt:'Exercices 1 à 4, à rendre sur feuille.', date:d(4), day:true, imp:3, src:[s], hist:[{at:Date.now() - 9e7, t:'Date : Ven. 8 janv. → Lun. 11 janv.', s:'Mail de Claire Martin'}]}), fresh1({cat:'colle', titre:'Colle d’algèbre', mat:'Mathématiques', date:d(2, 16), src:[s], doute:{t:'Autre date trouvée : jeudi à 17:00', date:d(3, 17), day:false}}), fresh1({cat:'controle', titre:'Contrôle de physique', mat:'Physique', txt:'Chapitres 1 à 5. Calculatrice autorisée.', date:d(9, 8), src:[s], imp:3}), fresh1({cat:'annonce', titre:'Réinscription ouverte', txt:'Dossier à compléter en ligne.', src:[s], conf:1}), fresh1({cat:'devoir', titre:'DM 2', mat:'Informatique', date:d(-6), day:true, src:[s]})].map((m, i) => [m.id + i, {...m, id:m.id + i}]));
 }
 
-const SCREENS = {ai:aiScreen, home, agenda, grades:gradesScreen, mails:mailsScreen, more, moodle:moodleScreen, mascol:mascolScreen, links:linksScreen, settings, memory:memScreen};
-const place = t => { const i = TABS.findIndex(x => x[0] === t); return i < 0 ? TABS.length - 1 : i; };
+// ---------- Ma journée ----------
+function dayCard(){
+  const now = Date.now(); let d = new Date(), next = false; const timed = x => on(x).filter(e => !e.all), t0 = timed(d);
+  if (t0.length ? t0.every(e => e.end <= now) : d.getHours() >= 18) { d = add(d, 1); next = true; }
+  const all = on(d), l = timed(d), free = []; let end = 0;
+  for (const e of l) { if (end && e.start - end >= 27e5 && e.start > now) free.push(hm(end) + ' – ' + hm(e.start) + ' (' + dur(e.start - end) + ')'); end = Math.max(end, e.end); }
+  const line = l.length ? l.length + ' cours, de ' + hm(l[0].start) + ' à ' + hm(end) : next ? 'Pas de cours demain.' : 'Pas de cours aujourd’hui.';
+  const lim = add(d, 3).getTime(), due = account && data.moodle && !mem.on ? data.moodle.events.filter(e => e.at > now && e.at < lim).slice(0, 3) : [];
+  const post = account && data.mails ? data.mails.list.filter(m => m.seen === false && !isRead(m) && m.at > now - 3 * 864e5 && KEY.test(fold(m.subject || ''))).slice(0, 3) : [];
+  const part = (t, h) => '<h3 class="dayh">' + t + '</h3>' + h;
+  return '<section class="card"><div class="head"><h2>Ma journée</h2><span class="small muted">' + (next ? 'Demain' : 'Aujourd’hui') + '</span></div><p class="dayline">' + line + '</p>' + (free.length ? '<p class="small muted mt">Temps libre : ' + free.join(', ') + '</p>' : '') + all.map(course).join('')
+    + (due.length ? part('À rendre bientôt', due.map(dueRow).join('')) : '') + (post.length ? part('Mails à lire', post.map(m => '<button class="filerow" data-mail="' + esc(m.uid) + '">' + rowIn('mails', m.subject, (m.name || m.mail) + ' · ' + shortDate(m.at)) + '</button>').join('')) : '') + '</section>';
+}
+
+// ---------- Simulateur de moyenne : tout est ramené sur 20 ----------
+let sim = read('sim', {}), simUe = '';
+const simLink = () => '<button class="card morerow mt16 simgo" data-tab="simu"><span class="chip">' + ico('grades') + '</span><span><strong>Simulateur de moyenne</strong><span class="small muted">Combien il te faut à la prochaine note</span></span>' + ico('right') + '</button>';
+const simNum = s => { const t = String(s ?? '').trim().replace(',', '.'), n = Number(t); return t && Number.isFinite(n) && n >= 0 && n < 1000 ? n : null; };
+const simId = u => u.code || u.title, simKey = u => data.grades.sem + '|' + simId(u);
+const simUnit = () => data.grades && (data.grades.units.find(u => simId(u) === simUe) || data.grades.units.find(u => u.items.some(i => i.num)) || data.grades.units[0]);
+const simGet = u => ({goal:'10', e:'1', c:{}, plus:[{n:'Prochaine note', c:'1', v:''}], ...sim[simKey(u)]});
+const simEdit = u => sim[simKey(u)] = sim[simKey(u)] || JSON.parse(JSON.stringify(simGet(u)));
+// Les colonnes de moyenne comptent pour 0 au départ, sinon une note serait prise deux fois.
+const simCoef = (s, i) => s.c[i.id] ?? (i.w < 0 || /^(moy|max|cow)$/.test(i.type || '') ? '0' : String(i.w || 1).replace('.', ','));
+function simCalc(u){
+  const s = simGet(u), r = {sum:0, c:0, k:0, goal:simNum(s.goal)};
+  for (const i of u.items) if (i.num) { const c = simNum(simCoef(s, i)) || 0; r.sum += c * i.value / (i.max || 20) * 20; r.c += c; }
+  r.now = r.c ? r.sum / r.c : null;
+  for (const p of s.plus) { const c = simNum(p.c) || 0, v = simNum(p.v); if (v === null) r.k += c; else { r.sum += c * Math.min(20, v); r.c += c; } }
+  r.all = r.c ? r.sum / r.c : null; return r;
+}
+function simSay(u){
+  const r = simCalc(u), big = (v, t) => '<p class="simbig">' + v + '<small>/20</small></p><p class="small muted">' + t + '</p>';
+  if (!r.c && !r.k) return '<p class="muted">Donne un coefficient à au moins une note.</p>';
+  if (!r.k) return big(nf(r.all), 'ta moyenne avec ces notes.');
+  if (r.goal === null || r.goal > 20) return '<p class="muted">Donne un objectif entre 0 et 20.</p>';
+  const need = (r.goal * (r.c + r.k) - r.sum) / r.k, top = (r.sum + 20 * r.k) / (r.c + r.k);
+  if (need <= 0) return '<p class="simok">Objectif déjà assuré</p><p class="small muted">Même avec 0 aux notes à venir, tu finis à ' + nf(r.sum / (r.c + r.k)) + '.</p>';
+  if (need > 20) return '<p class="simno">Objectif hors d’atteinte</p><p class="small muted">Avec 20 partout, tu finirais à ' + nf(Math.floor(top * 100) / 100) + '.</p>';
+  return big(nf(Math.ceil(need * 100 - 1e-6) / 100), 'à avoir en moyenne aux notes à venir pour finir à ' + nf(r.goal) + '.');
+}
+const simAvg = u => { const r = simCalc(u); return r.all === null ? '–' : nf(r.all); };
+function simTotal(){ let s = 0, c = 0; for (const u of data.grades.units) { const r = simCalc(u), e = simNum(simGet(u).e) || 0; if (r.all !== null) { s += r.all * e; c += e; } } return c ? nf(s / c) + ' / 20' : '–'; }
+const simIn = (k, v, label, text) => '<input class="simin' + (text ? ' text' : '') + '" id="sim-' + esc(k) + '" data-sim="' + esc(k) + '" value="' + esc(v) + '" aria-label="' + esc(label) + '" autocomplete="off"' + (text ? ' maxlength="40"' : ' inputmode="decimal" maxlength="6"') + '>';
+function simScreen(){
+  if (!account) return guard('Simulateur', 'Moyenne');
+  const u = simUnit(); if (!u) return header('Simulateur', 'Moyenne') + '<section class="card">' + state('grades', '<p class="muted">Aucune matière pour ce semestre.</p>') + '</section>';
+  const s = simGet(u), l = u.items.filter(i => i.num), us = data.grades.units;
+  return header('Simulateur', 'Moyenne') + (us.length > 1 ? '<div class="chips mb">' + us.map(x => '<button data-simue="' + esc(simId(x)) + '" class="' + (x === u ? 'on' : '') + '">' + esc(x.title) + '</button>').join('') + '</div>' : '') + '<div class="stack two"><section class="card"><h2>' + esc(u.title) + '</h2><div class="simrow"><span>Mon objectif sur 20</span>' + simIn('goal', s.goal, 'Objectif sur 20') + '</div><div id="simOut" class="simout" aria-live="polite">' + simSay(u) + '</div></section>'
+    + '<section class="card"><h2>Notes à venir</h2><p class="small muted mt">Laisse la note vide pour savoir combien il te faut.</p><div class="simplus small muted"><span>Nom</span><span>Coef.</span><span>Note /20</span><span></span></div>' + s.plus.map((p, i) => '<div class="simplus">' + simIn('pn|' + i, p.n, 'Nom de la note', true) + simIn('pc|' + i, p.c, 'Coefficient') + simIn('pv|' + i, p.v, 'Note supposée sur 20') + '<button class="iconbtn" data-simdrop="' + i + '" aria-label="Retirer cette note">' + ico('trash') + '</button></div>').join('') + '<div class="actions"><button class="btn soft" data-action="simAdd">Ajouter une note</button></div></section>'
+    + '<section class="card"><h2>Mes notes</h2><p class="small muted mt">Vérifie les coefficients : Tomuss ne les donne pas toujours. Mets 0 pour ne pas compter une note.</p>' + (l.length ? l.map(i => '<div class="simrow"><span><strong>' + esc(i.name) + '</strong><span class="small muted">' + nf(i.value) + ' / ' + nf(i.max || 20) + (i.max ? '' : ' (barème supposé)') + '</span></span>' + simIn('c|' + i.id, simCoef(s, i), 'Coefficient de ' + i.name) + '</div>').join('') : '<p class="muted mt">Aucune note chiffrée pour le moment.</p>') + '</section>'
+    + '<section class="card"><h2>Semestre</h2><div class="simrow"><span>Moyenne estimée</span><b id="simAll">' + simTotal() + '</b></div>' + us.map(x => '<div class="simrow"><span><strong>' + esc(x.title) + '</strong><span class="small muted" data-simavg="' + esc(simId(x)) + '">' + simAvg(x) + '</span></span>' + simIn('e|' + simId(x), simGet(x).e, 'Coefficient de ' + x.title) + '</div>').join('') + '<p class="small muted mt">Estimation : les règles exactes (compensation, seuils, absences) sont celles de ta licence.</p></section></div>';
+}
+// La frappe met à jour les résultats sans redessiner les champs : le clavier de l'iPhone reste ouvert.
+function simType(t){
+  const k = t.dataset.sim, j = k.indexOf('|'), a = j < 0 ? k : k.slice(0, j), b = k.slice(j + 1), u = a === 'e' ? data.grades.units.find(x => simId(x) === b) : simUnit(); if (!u) return; const s = simEdit(u);
+  if (a === 'goal') s.goal = t.value; else if (a === 'e') s.e = t.value; else if (a === 'c') s.c[b] = t.value; else if (s.plus[+b]) s.plus[+b][a[1]] = t.value;
+  write('sim', sim); $('simOut').innerHTML = simSay(simUnit()); $('simAll').textContent = simTotal();
+  document.querySelectorAll('[data-simavg]').forEach(n => { const x = data.grades.units.find(y => simId(y) === n.dataset.simavg); if (x) n.textContent = simAvg(x); }); shown = simScreen();
+}
+
+// ---------- Ambiances et couleurs ----------
+const MOODS = [['ocean','Océan'],['foret','Forêt'],['soleil','Coucher de soleil'],['lavande','Lavande'],['graphite','Graphite']], HUES = [215, 190, 160, 125, 80, 42, 22, 355, 325, 275];
+const moodPick = () => '<p class="lbl">Ambiance</p><div class="moods">' + MOODS.map(m => '<button data-mood="' + m[0] + '" aria-pressed="' + (mood === m[0]) + '"><i class="m-' + m[0] + '"></i>' + m[1] + '</button>').join('') + '</div><p class="small muted mt16">Pour changer la couleur d’une matière, touche un de ses cours.' + (Object.keys(colors).length ? ' <button class="inlink" data-action="tintReset">Couleurs automatiques</button>' : '') + '</p>';
+const colorPick = c => { const v = colors[subj(c.title)]; return '<p class="lbl">Couleur de la matière</p><div class="tints" role="group" aria-label="Couleur de la matière">' + HUES.map((h, i) => '<button data-tint="' + h + '" style="--hue:hsl(' + h + ' 62% 46%)" aria-pressed="' + (v === h) + '" aria-label="Couleur ' + (i + 1) + '"></button>').join('') + '<button class="auto" data-tint="" aria-pressed="' + (v === undefined) + '">Auto</button></div>'; };
+
+// ---------- Notifications ----------
+const PUSH0 = {on:false, id:'', lead:15, chg:true, morn:420};
+let push = {...PUSH0, ...read('push', {})}, pushOut = read('pushout', ''), pushWait = 0, pushBusy = false, pushErr = '';
+const pushCan = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const onApple = /iPhone|iPad/.test(navigator.userAgent), installed = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+function pushData(){
+  const now = Date.now(), lim = now + 21 * 864e5;
+  const ev = events.filter(e => !e.all && e.end > now && e.start < lim).slice(0, 220).map(e => { const k = e.own ? '' : e.key || keyOf(e); return {k, t:e.title.slice(0, 100), p:(e.place || '').slice(0, 80), s:e.start, e:e.end, ...(e.own || e.key || (k.startsWith('u|') && k.slice(2).includes('|')) ? {m:1} : {})}; });
+  return {ical, lead:push.lead, chg:!!push.chg, morn:push.morn, ev, hide:Object.keys(patches).filter(k => patches[k].hide).slice(-200)};
+}
+async function pushSend(force){
+  if (!push.on || !account || demoing) return;
+  // Un vieux calendrier ne doit pas remplacer celui, plus récent, que le serveur surveille.
+  if (!force && ical && Date.now() - synced > 9e5) return;
+  const r = await navigator.serviceWorker.ready; let s = await r.pushManager.getSubscription();
+  if (!s) { if (Notification.permission !== 'granted') { pushForget(); softRender(); return; } s = await r.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:vecKey((await api('push-key')).key)}); }
+  const j = s.toJSON(), body = {sub:{endpoint:j.endpoint, p256dh:j.keys.p256dh, auth:j.keys.auth}, ...pushData()}, sig = hash(JSON.stringify(body));
+  if (!force && sig === read('pushsig', '')) return;
+  push.id = (await api('push-save', body)).id; write('push', push); write('pushsig', sig); pushErr = '';
+}
+const vecKey = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+function pushSoon(force){ if (!push.on || demoing) return; clearTimeout(pushWait); pushWait = setTimeout(() => pushSend(force).catch(e => { pushErr = e.message; if (tab === 'settings') softRender(); }), 1200); }
+function pushPrefs(){ write('push', push); render(); pushSoon(true); }
+function pushInit(){ if (push.on && pushCan()) pushSoon(); }
+function pushForget(){ if (push.id) pushOut = push.id; const was = push.on; push = {...push, on:false, id:''}; clearTimeout(pushWait); pushErr = ''; if (demoing) return; write('push', push); localStorage.removeItem('ma-doua-pushsig'); if (was && pushCan()) navigator.serviceWorker.ready.then(r => r.pushManager.getSubscription()).then(s => s && s.unsubscribe()).catch(() => {}); }
+async function pushStart(){
+  if (pushBusy || demoing) { if (demoing) notify('Démo : cette action n’est pas disponible.'); return; } pushBusy = true;
+  try {
+    // La permission est demandée en premier : l'iPhone exige qu'elle suive directement le toucher.
+    const ok = await Notification.requestPermission(); if (ok !== 'granted') throw new Error('Notifications refusées. Autorise-les dans les réglages du téléphone ou du navigateur.');
+    push.on = true; render(); await pushSend(true); notify('Notifications activées');
+  } catch (e) { push.on = false; push.id = ''; write('push', push); pushErr = e.message; notify(e.message); }
+  finally { pushBusy = false; render(); }
+}
+function pushCard(){
+  const box = h => '<section class="card"><h2>Notifications</h2>' + h + '</section>', say = t => '<p class="small muted mt">' + t + '</p>';
+  if (!pushCan()) return box(say(onApple && !installed() ? 'Sur iPhone, ouvre Ma Doua depuis son icône sur l’écran d’accueil pour activer les notifications.' : 'Ce navigateur ne gère pas les notifications.'));
+  if (!account || (!ical && !mine.length)) return box(say('Connecte ton compte et ajoute ton emploi du temps pour être prévenu de tes cours.'));
+  const err = pushErr ? '<p class="error" role="alert">' + esc(pushErr) + '</p>' : '', opt = (l, v) => l.map(x => '<option value="' + x[0] + '"' + (x[0] === v ? ' selected' : '') + '>' + x[1] + '</option>').join('');
+  if (!push.on) return box(say('Prochain cours, changement de salle et résumé du matin, même appli fermée. Ton lien iCal et tes prochains cours seront gardés chiffrés dans ta base Cloudflare.') + err + '<div class="actions"><button class="btn" data-action="pushOn"' + (pushBusy ? ' disabled' : '') + '>Activer</button></div>');
+  return box('<label>Avant un cours<select id="pushLead">' + opt([[0, 'Jamais'], [5, '5 minutes avant'], [10, '10 minutes avant'], [15, '15 minutes avant'], [30, '30 minutes avant'], [60, '1 heure avant']], push.lead) + '</select></label><label>Résumé du matin<select id="pushMorn">' + opt([[-1, 'Jamais'], [360, 'À 6 h'], [390, 'À 6 h 30'], [420, 'À 7 h'], [450, 'À 7 h 30'], [480, 'À 8 h']], push.morn) + '</select></label><div class="chips wrap mt16"><button data-pushpref="chg" class="' + (push.chg ? 'on' : '') + '" aria-pressed="' + !!push.chg + '">Changements d’emploi du temps</button></div>' + say('L’emploi du temps est vérifié toutes les 30 minutes environ, de 6 h à 22 h.') + err + '<div class="actions"><button class="btn soft" data-action="pushTest"' + (push.id ? '' : ' disabled') + '>Tester</button><button class="btn danger" data-action="pushOff">Désactiver</button></div>');
+}
+
+const SCREENS = {ai:aiScreen, home, agenda, grades:gradesScreen, mails:mailsScreen, more, moodle:moodleScreen, mascol:mascolScreen, links:linksScreen, settings, memory:memScreen, simu:simScreen};
+const place = t => { const i = TABS.findIndex(x => x[0] === (t === 'simu' ? 'grades' : t)); return i < 0 ? TABS.length - 1 : i; };
 let shown = '', soft = 0;
 // Retient les listes dépliées, le défilement et le curseur pendant qu'on redessine.
 function hold(v){
@@ -1601,12 +1718,13 @@ function softRender(){
 }
 const tops = {};
 function go(t, back){
-  if (t === tab && shown) { scrollTo({top:0, behavior:calm.matches ? 'auto' : 'smooth'}); return; }
+  if (t === tab && shown) { scrollTo({top:0, behavior:calm.matches ? 'auto' : 'smooth'}); openMoodle(); return; }
   if (tab === 'grades' && t !== 'grades' && data.grades && seen) { seen = [...new Set([...seen, ...gradeKeys()])]; write('seen', seen); }
   if (t !== 'moodle') find = ''; if (t !== 'grades') semester = ''; tops[tab] = scrollY;
   const a = place(tab), b = place(t); $('view').style.setProperty('--from', (b === a ? (SUBS.includes(t) ? 1 : -1) : Math.sign(b - a)) * 22 + 'px');
   tab = t; if (!back) history.pushState(null, '', '#' + t); render(true); if (back && tops[t]) scrollTo(0, tops[t]);
   if (t === 'mascol' && !data.mascol) load('mascol');
+  if (!back || !data.moodle) openMoodle();
 }
 // Bouton ou geste retour : ferme la fenêtre ouverte, sinon revient à l'onglet précédent.
 addEventListener('popstate', () => {
@@ -1619,8 +1737,8 @@ function notify(m){ const t = $('toast'); t.textContent = m; if (t.showPopover) 
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 const isDark = () => theme === 'dark' || (theme === 'auto' && darkQuery.matches);
 function applyTheme(){
-  document.documentElement.dataset.theme = isDark() ? 'dark' : 'light';
-  document.querySelector('meta[name=theme-color]').content = isDark() ? '#0b101b' : '#eaf0fb';
+  document.documentElement.dataset.theme = isDark() ? 'dark' : 'light'; document.documentElement.dataset.mood = mood;
+  document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || (isDark() ? '#0b101b' : '#eaf0fb');
 }
 function setTheme(t){ theme = t; write('theme', t); applyTheme(); render(); }
 darkQuery.addEventListener('change', applyTheme);
@@ -1636,7 +1754,7 @@ const ACTIONS = {
   async memOn(){ try { await api('mem-state', {on:true}); mem.on = true; memReady = true; memKeep(); shown = ''; render(); notify('Mémoire activée'); memRun(); } catch (e) { notify(e.message); } },
   async memOff(){ try { await api('mem-state', {on:false}); mem.on = false; memKeep(); memPaint(); notify('Mémoire en pause'); } catch (e) { notify(e.message); } },
   async memClear(){ if (!confirm('Supprimer tous les souvenirs, sur tous tes appareils ? La mémoire sera mise en pause.')) return; if (memBusy) { notify('Mise à jour en cours. Réessaie dans un instant.'); return; } try { const r = await api('mem-clear'); souv = new Map(); mem = {on:false, last:0, epoch:r.epoch, cur:0, known:[]}; edtq = []; write('edtq', edtq); memQ = memCat = ''; memKeep(); shown = ''; render(); notify('Mémoire vidée'); } catch (e) { notify(e.message); } },
-  memNow(){ load('mails', true); load('moodle', true); memSoon(); },
+  memNow(){ load('mails', true); memSoon(); },
   ai2Key(){ aiSlot = 2; $('aiError').textContent = ''; $('aiKey').value = ''; aiForm(ai2 ? ai2.v : 'groq'); $('aiDialog').showModal(); },
   async ai2Off(){ try { await api('ai-off', {slot:2}); ai2 = null; localStorage.removeItem('ma-doua-ai2'); render(); notify('Analyse par Cloudflare'); } catch (e) { notify(e.message); } },
   aiKey(){ aiSlot = 1; $('aiError').textContent = ''; $('aiKey').value = ''; aiForm(ai ? ai.v : 'gemini'); $('aiDialog').showModal(); },
@@ -1665,7 +1783,7 @@ const ACTIONS = {
   sync(){ sync(true); },
   async copy(){ try { await navigator.clipboard.writeText(JSON.stringify(links)); notify('Liens copiés'); } catch { notify('Copie refusée par le navigateur.'); } },
   import(){ $('importText').value = ''; $('importError').textContent = ''; $('importDialog').showModal(); },
-  unlink(){ if (!confirm('Retirer ton emploi du temps de cet appareil ?')) return; ical = ''; official = []; patches = {}; localStorage.removeItem('ma-doua-patches'); merge(); synced = 0; syncError = ''; moved = {}; ['ical','events','synced','moved'].forEach(k => localStorage.removeItem('ma-doua-' + k)); render(); },
+  unlink(){ if (!confirm('Retirer ton emploi du temps de cet appareil ?')) return; ical = ''; official = []; patches = {}; localStorage.removeItem('ma-doua-patches'); merge(); synced = 0; syncError = ''; moved = {}; ['ical','events','synced','moved'].forEach(k => localStorage.removeItem('ma-doua-' + k)); pushSoon(true); render(); },
   async clear(){
     if (!confirm('Tout effacer sur cet appareil ? Ton compte sera déconnecté, et ta clé IA, ton lien iCal, tes raccourcis et tes réglages seront retirés.')) return;
     // D'abord l'appareil, sans attendre le réseau ; ensuite les cookies chiffrés, côté serveur.
@@ -1676,6 +1794,11 @@ const ACTIONS = {
   stopAi(){ if (aiStop) aiStop.abort(); },
   stopMails(){ mailStop = true; },
   update(){ if (freshSw) { freshSw.postMessage('skip'); $('fresh').hidden = true; } },
+  pushOn(){ pushStart(); },
+  async pushOff(){ const id = push.id; pushForget(); render(); try { if (id) await api('push-off', {id}); pushOut = ''; notify('Notifications désactivées'); } catch (e) { notify('Désactivées sur cet appareil.'); } },
+  async pushTest(){ try { await api('push-test', {id:push.id}); notify('Envoyée : elle arrive dans quelques secondes'); } catch (e) { notify(e.message); } },
+  simAdd(){ const s = simEdit(simUnit()); s.plus.push({n:'Note à venir', c:'1', v:''}); write('sim', sim); render(); },
+  tintReset(){ if (!confirm('Remettre les couleurs automatiques pour toutes les matières ?')) return; colors = {}; write('colors', colors); TINT.clear(); render(); },
   quitDemo(){ history.replaceState(null, '', '/'); location.reload(); }
 };
 document.addEventListener('click', e => {
@@ -1712,9 +1835,14 @@ document.addEventListener('click', e => {
   else if (d.act) openActivity(d.act, d.title || b.textContent.trim());
   else if (d.mascol) openMascol(d.mascol, b);
   else if (d.themeChoice) setTheme(d.themeChoice);
+  else if (d.mood) { mood = d.mood; write('mood', mood); applyTheme(); render(); }
+  else if (d.tint !== undefined) { if (!current) return; const k = subj(current.title); if (d.tint === '') delete colors[k]; else colors[k] = +d.tint; write('colors', colors); TINT.clear(); b.parentNode.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); render(); }
+  else if (d.simue) { simUe = d.simue; render(); }
+  else if (d.simdrop) { const s = simEdit(simUnit()); s.plus.splice(+d.simdrop, 1); write('sim', sim); render(); }
+  else if (d.pushpref) { push[d.pushpref] = !push[d.pushpref]; pushPrefs(); }
   else if (d.course) {
     const c = events[+d.course]; if (!c) return; current = c;
-    $('courseBody').innerHTML = '<h2>' + esc(c.title) + '</h2><p class="muted mt">' + esc(spanText(c)) + '</p><p class="mt"><strong>' + esc(c.place || (c.own ? 'Sans lieu' : 'Salle non indiquée')) + '</strong></p>' + (c.note ? '<p class="detail small">' + esc(c.note) + '</p>' : '') + eventTools(c);
+    $('courseBody').innerHTML = '<h2>' + esc(c.title) + '</h2><p class="muted mt">' + esc(spanText(c)) + '</p><p class="mt"><strong>' + esc(c.place || (c.own ? 'Sans lieu' : 'Salle non indiquée')) + '</strong></p>' + (c.note ? '<p class="detail small">' + esc(c.note) + '</p>' : '') + colorPick(c) + eventTools(c);
     $('courseDialog').showModal();
   }
   else if (d.link) {
@@ -1734,7 +1862,7 @@ document.addEventListener('submit', e => {
     const u = $('loginUser').value.trim(), p = $('loginPass').value, b = $('loginGo');
     if (!u || !p) { $('loginError').textContent = 'Remplis les deux champs.'; return; }
     if (b.disabled) return; b.disabled = true; b.textContent = 'Connexion…'; $('loginError').textContent = '';
-    flushBye().then(ok => { if (!ok) throw new Error('Pas de connexion Internet.'); newSession(); return api('login', {u, p}); }).then(() => { account = u; write('account', u); $('loginPass').value = ''; $('loginDialog').close(); notify('Connecté à Lyon 1'); render(true); memInit(); refreshAll(true); if (tab === 'mascol') load('mascol'); }, err => { $('loginError').textContent = err.message; }).finally(() => { b.disabled = false; b.textContent = 'Se connecter'; });
+    flushBye().then(ok => { if (!ok) throw new Error('Pas de connexion Internet.'); newSession(); return api('login', {u, p}); }).then(() => { account = u; write('account', u); $('loginPass').value = ''; $('loginDialog').close(); notify('Connecté à Lyon 1'); render(true); memInit(); refreshAll(true); openMoodle(); if (tab === 'mascol') load('mascol'); }, err => { $('loginError').textContent = err.message; }).finally(() => { b.disabled = false; b.textContent = 'Se connecter'; });
   } else if (e.target.id === 'icalForm') {
     draft = $('icalUrl').value.trim();
     if (!draft) { syncError = 'Colle d’abord ton lien.'; return render(); }
@@ -1752,8 +1880,8 @@ document.addEventListener('submit', e => {
     links = l; $('importDialog').close(); saveLinks();
   }
 });
-document.addEventListener('input', e => { if (e.target.id === 'courseFind') { find = e.target.value; findCourses(); } else if (e.target.id === 'memFind') { memQ = e.target.value; memPaint(); } });
-document.addEventListener('change', e => { if (e.target.id === 'aiWho') { profile = e.target.value.trim().slice(0, 80) || 'étudiant'; write('profile', profile); notify('Profil enregistré'); } else if (e.target.id === 'eventAll') $('eventHours').hidden = e.target.checked; else if (e.target.id === 'eventDay') { if ($('eventLast').value < e.target.value) $('eventLast').value = e.target.value; } else if (e.target.id === 'aiModel') { ai.model = e.target.value; write('ai', ai); notify('Modèle changé'); } else if (e.target.id === 'ai2Model') { ai2.model = e.target.value; write('ai2', ai2); notify('Modèle changé'); } else if (e.target.id === 'aiName') aiForm(e.target.value); });
+document.addEventListener('input', e => { if (e.target.id === 'courseFind') { find = e.target.value; findCourses(); } else if (e.target.id === 'memFind') { memQ = e.target.value; memPaint(); } else if (e.target.dataset.sim) simType(e.target); });
+document.addEventListener('change', e => { if (e.target.id === 'aiWho') { profile = e.target.value.trim().slice(0, 80) || 'étudiant'; write('profile', profile); notify('Profil enregistré'); } else if (e.target.id === 'eventAll') $('eventHours').hidden = e.target.checked; else if (e.target.id === 'eventDay') { if ($('eventLast').value < e.target.value) $('eventLast').value = e.target.value; } else if (e.target.id === 'aiModel') { ai.model = e.target.value; write('ai', ai); notify('Modèle changé'); } else if (e.target.id === 'ai2Model') { ai2.model = e.target.value; write('ai2', ai2); notify('Modèle changé'); } else if (e.target.id === 'aiName') aiForm(e.target.value); else if (e.target.id === 'pushLead') { push.lead = +e.target.value; pushPrefs(); } else if (e.target.id === 'pushMorn') { push.morn = +e.target.value; pushPrefs(); } });
 $('aiKey').addEventListener('input', e => { const v = guessAi(e.target.value.trim()); if (v) aiForm(v); });
 $('aiText').addEventListener('input', e => { e.target.style.height = 'auto'; e.target.style.height = Math.min(132, e.target.scrollHeight) + 'px'; });
 $('aiText').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(pointer: fine)').matches) { e.preventDefault(); sendChat(); } });
@@ -1805,7 +1933,7 @@ function demo(name){
   memDemo(); const m = monday(new Date()), at = (d, h, min) => new Date(m.getFullYear(), m.getMonth(), m.getDate() + d, h, min || 0).getTime(), c = (title, place, d, h, len) => ({title, place, note:'', start:at(d, h), end:at(d, h) + len * 36e5, all:false});
   events = [-7, 0, 7, 14].flatMap(w => [c('Algèbre CM','Amphi Jordan',w,8,1.5), c('Analyse TD','Braconnier 12',w,10,2), c('Physique CM','Amphi Ampère',w+1,9,2), c('Informatique TP','Nautibus TP3',w+1,14,3), c('Analyse CM','Amphi Jordan',w+2,8,1.5), c('Anglais TD','Quai 43',w+2,18,2), c('Algèbre TD','Braconnier 7',w+3,10,2), c('Sport','Halle Lavoisier',w+3,10,2), c('Informatique CM','Amphi Thémis',w+4,14,1.5)]).sort((a, b) => a.start - b.start);
   official = events; mine = []; patches = {}; ical = 'demo'; synced = Date.now(); account = 'demo';
-  data.grades = {...parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}), at:Date.now()}; seen = [];
+  data.grades = {...parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}), at:Date.now()}; seen = []; { const g = (id, name, value) => ({id, type:'note', num:true, name, value, max:20, avg:10.8, med:11, rank:[9, 30], rankGrp:null, date:'20261203', w:1}); data.grades.units.push({code:'PHY1', title:'Physique 1', items:[g('p1', 'CC 1', 9), g('p2', 'TP noté', 13)]}); }
   data.mails = {unseen:2, total:250, at:Date.now(), list:[{uid:3,seen:false,at:Date.now()-36e5,subject:'Convocation aux examens de janvier',name:'Scolarité Sciences',mail:'a@b'},{uid:2,seen:false,at:Date.now()-9e7,subject:'Changement de salle pour le TD',name:'Claire Martin',mail:'a@b'},{uid:1,seen:true,at:Date.now()-2e8,subject:'Prêt à rendre bientôt',name:'BU Lyon 1',mail:'a@b'}]};
   data.moodle = {at:Date.now(), courses:[{id:1,name:'Algèbre 1',progress:60},{id:2,name:'Informatique',progress:null}], events:[{name:'Devoir maison 3',course:'Algèbre 1',at:Date.now()+2e8,url:'https://moodle.univ-lyon1.fr/'}]};
   const [, t, z] = name.split('-'); tab = SCREENS[t] ? t : 'home'; if (z) zoom = z; render(true);
@@ -1824,6 +1952,7 @@ if ('serviceWorker' in navigator) {
     r.addEventListener('updatefound', () => { const w = r.installing; if (w) w.addEventListener('statechange', () => { if (w.state === 'installed') ready(w); }); });
     let last = Date.now(); document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 6e5) { last = Date.now(); r.update().catch(() => {}); } });
   }).catch(() => {});
+  navigator.serviceWorker.addEventListener('message', e => { const t = e.data && e.data.go; if (t && SCREENS[t]) { ACTIONS.close(); go(t); } });
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (freshSw && !asked) { asked = true; location.reload(); } });
 }
 const start = location.hash;
@@ -1831,7 +1960,7 @@ render(true);
 if (start.startsWith('#demo')) demo(start.slice(1));
 else {
   flushBye(); const fresh = () => { flushBye(); if (ical && Date.now() - tried > 6e4) sync(false); refreshAll(false); };
-  memInit(); fresh(); if (tab === 'mascol') load('mascol');
+  memInit(); pushInit(); fresh(); if (!data.moodle) openMoodle(); if (tab === 'mascol') load('mascol');
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { newDay(); if (tab === 'home' || tab === 'agenda') softRender(); fresh(); } });
   setInterval(() => { if (!document.hidden && ical && Date.now() - tried > 3e5) sync(false); }, 30000);
   setInterval(() => { if (document.hidden) return; newDay(); if ((tab === 'home' || tab === 'agenda') && !document.querySelector('dialog[open]')) softRender(); }, 30000);

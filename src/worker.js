@@ -79,7 +79,7 @@ async function setSession(env, s, headers) {
     if (JSON.stringify(now[k] || {}) === JSON.stringify(was[k] || {})) continue;
     const v = await seal(env, 'jar-' + k, { g: s.g, d: now[k] || {} });
     if (v.length > 3900) console.warn('cookie trop long', k, v.length);
-    headers.append('Set-Cookie', v.length > 3900 ? cookie(JAR + '-' + k, '', 0) : cookie(JAR + '-' + k, v, 86400));
+    headers.append('Set-Cookie', v.length > 3900 ? cookie(JAR + '-' + k, '', 0) : cookie(JAR + '-' + k, v, k === 'm' ? 604800 : 86400));
   }
   if (s.legacy) headers.append('Set-Cookie', cookie(JAR, '', 0));
 }
@@ -790,6 +790,147 @@ async function vectors(env, body) {
   return { v: j.data.map(d => { let top = 1e-9; for (const x of d) top = Math.max(top, Math.abs(x)); return b64(new Uint8Array(Int8Array.from(d, x => Math.round(x / top * 127)).buffer)); }) };
 }
 
+// ---------- Notifications : chaque appareil a une ligne chiffrée avec SEAL (abonnement, lien iCal, prochains cours) ----------
+const PUSHES = ['push-key', 'push-save', 'push-off', 'push-test'];
+const PUSHID = /^[\w-]{32}$/, PUSHHOST = /(^|\.)push\.apple\.com$|^fcm\.googleapis\.com$|(^|\.)push\.services\.mozilla\.com$|(^|\.)notify\.windows\.com$/;
+// Heure de Paris par simple calcul : dernier dimanche de mars et d'octobre, à 1 h UTC.
+const parisOff = t => { const y = new Date(t).getUTCFullYear(), last = m => { const d = Date.UTC(y, m + 1, 0, 1); return d - new Date(d).getUTCDay() * 864e5; }; return t >= last(2) && t < last(9) ? 72e5 : 36e5; };
+const paris = t => new Date(t + parisOff(t)), fromParis = u => u - parisOff(u - 36e5);
+const parisDay = t => { const p = paris(t); return Date.UTC(p.getUTCFullYear(), p.getUTCMonth(), p.getUTCDate()); };
+const clock = t => paris(t).toISOString().slice(11, 16);
+const dayName = (t, now) => { const n = Math.round((parisDay(t) - parisDay(now)) / 864e5), p = paris(t); return n === 0 ? 'aujourd’hui' : n === 1 ? 'demain' : ['dim.', 'lun.', 'mar.', 'mer.', 'jeu.', 'ven.', 'sam.'][p.getUTCDay()] + ' ' + p.getUTCDate() + '/' + String(p.getUTCMonth() + 1).padStart(2, '0'); };
+const nextCheck = now => { const t = now + 18e5, h = paris(t).getUTCHours(); return h >= 6 && h < 22 ? t : fromParis(parisDay(t) + (h >= 22 ? 864e5 : 0) + 216e5); };
+const mornAt = (d, t) => fromParis(parisDay(t) + d.morn * 6e4);
+function nextDue(d, now, chk) {
+  const at = [now + 864e5];
+  if (d.lead) for (const e of d.ev) { const x = e.s - d.lead * 6e4; if (x > now) at.push(x); }
+  if (d.morn >= 0) { const x = mornAt(d, now); at.push(x > now ? x : mornAt(d, now + 864e5)); }
+  if (d.ical && d.chg) at.push(Math.max(chk, now + 3e4));
+  return Math.min(...at);
+}
+// Clés d'envoi : créées une seule fois, puis gardées chiffrées dans la base.
+async function pushKeys(env) {
+  const get = async () => { const r = await env.MEM.prepare('SELECT blob FROM pushkey WHERE id=1').first(); return r && unseal(env, 'pushkey', r.blob); };
+  let k = await get();
+  if (!k) {
+    const p = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const made = { pub: b64(new Uint8Array(await crypto.subtle.exportKey('raw', p.publicKey))), jwk: await crypto.subtle.exportKey('jwk', p.privateKey) };
+    await env.MEM.prepare('INSERT OR IGNORE INTO pushkey(id,blob) VALUES(1,?)').bind(await seal(env, 'pushkey', made)).run(); k = await get();
+  }
+  if (!k) throw new Fail(503, 'Les notifications ne sont pas disponibles.', 'push');
+  return k;
+}
+// Contenu chiffré pour l'appareil (RFC 8291) : le service d'Apple ou de Google ne peut pas le lire.
+async function pushCrypt(sub, text, fixed) {
+  const ua = unb64(sub.p256dh), auth = unb64(sub.auth), ec = { name: 'ECDH', namedCurve: 'P-256' }, me = fixed ? fixed.keys : await crypto.subtle.generateKey(ec, true, ['deriveBits']), salt = fixed ? fixed.salt : crypto.getRandomValues(new Uint8Array(16));
+  const mine = new Uint8Array(await crypto.subtle.exportKey('raw', me.publicKey)), shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', ua, ec, false, []) }, me.privateKey, 256);
+  const hk = async (ikm, s, info, n) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: s, info }, await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']), n * 8));
+  const ikm = await hk(shared, auth, join(enc.encode('WebPush: info\0'), ua, mine), 32), cek = await hk(ikm, salt, enc.encode('Content-Encoding: aes128gcm\0'), 16), iv = await hk(ikm, salt, enc.encode('Content-Encoding: nonce\0'), 12);
+  const body = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']), join(enc.encode(text), new Uint8Array([2]))));
+  return join(salt, new Uint8Array([0, 0, 16, 0, 65]), mine, body);
+}
+async function pushPost(env, sub, msg) {
+  const k = await pushKeys(env), part = o => b64(enc.encode(JSON.stringify(o)));
+  const head = part({ typ: 'JWT', alg: 'ES256' }) + '.' + part({ aud: new URL(sub.endpoint).origin, exp: Math.floor(Date.now() / 1000) + 43200, sub: 'https://ma-doua.yayou.workers.dev' });
+  const key = await crypto.subtle.importKey('jwk', k.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']), sign = b64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(head))));
+  const body = await pushCrypt(sub, JSON.stringify(msg));
+  for (let i = 0; ; i++) {
+    let st = 0; try { const r = await fetch(sub.endpoint, { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(8000), headers: { Authorization: 'vapid t=' + head + '.' + sign + ', k=' + k.pub, 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: '3600', Urgency: 'high' }, body }); st = r.status; if (r.body) r.body.cancel().catch(() => {}); } catch {}
+    if (i || (st && st < 500)) { if (st < 200 || st > 299) console.error('push', st); return st; }
+  }
+}
+async function pushDrop(env, id) { if (!env.MEM || !PUSHID.test(id || '')) return; try { await env.MEM.prepare('DELETE FROM push WHERE id=?').bind(id).run(); } catch (e) { console.error('push drop'); } }
+const calUrl = u => String(u || '').trim().replace(/^(webcals?|http):/i, 'https:');
+function pushClean(body) {
+  const bad = () => new Fail(400, 'Demande invalide.'), s = body.sub || {}; let u, p, a;
+  try { u = new URL(s.endpoint); p = unb64(s.p256dh); a = unb64(s.auth); } catch { throw bad(); }
+  if (u.protocol !== 'https:' || u.port || u.username || !PUSHHOST.test(u.hostname) || u.href.length > 1000 || p.length !== 65 || p[0] !== 4 || a.length !== 16) throw new Fail(400, 'Ce navigateur n’est pas pris en charge pour les notifications.');
+  const ical = calUrl(body.ical); if (ical) { let c; try { c = new URL(ical); } catch { throw bad(); } if (!allowed(c) || ical.length > 2000) throw bad(); }
+  if (!Array.isArray(body.ev) || body.ev.length > 250 || !Array.isArray(body.hide) || body.hide.length > 200) throw bad();
+  const txt = (v, n) => String(v ?? '').slice(0, n), ev = body.ev.map(e => { if (!e || !Number.isFinite(e.s) || !Number.isFinite(e.e)) throw bad(); return { k: txt(e.k, 300), t: txt(e.t, 100), p: txt(e.p, 80), s: e.s, e: e.e, ...(e.m ? { m: 1 } : {}) }; });
+  return { sub: { endpoint: u.href, p256dh: s.p256dh, auth: s.auth }, ical, lead: [5, 10, 15, 30, 60].includes(body.lead) ? body.lead : 0, chg: body.chg === true, morn: Number.isInteger(body.morn) && body.morn >= 0 && body.morn < 1440 ? body.morn : -1, ev, hide: body.hide.map(h => txt(h, 300)) };
+}
+async function pushApi(env, u, name, body) {
+  if (!env.MEM) throw new Fail(503, 'Les notifications ne sont pas installées.', 'push');
+  const db = env.MEM, me = await ownerOf(env, u), now = Date.now();
+  try {
+    if (name === 'push-key') return { key: (await pushKeys(env)).pub };
+    if (name === 'push-save') {
+      const d = pushClean(body), id = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(me + '|' + d.sub.endpoint)))).slice(0, 32);
+      const old = await db.prepare('SELECT last,chk FROM push WHERE id=?').bind(id).first(), last = old ? old.last : now, chk = old ? old.chk : now + 18e5;
+      if (!old && (await db.prepare('SELECT COUNT(*) n FROM push WHERE owner=?').bind(me).first()).n >= 8) await db.prepare('DELETE FROM push WHERE id=(SELECT id FROM push WHERE owner=? ORDER BY upd LIMIT 1)').bind(me).run();
+      await db.prepare('INSERT INTO push(id,owner,due,last,chk,upd,blob) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET due=excluded.due, upd=excluded.upd, blob=excluded.blob').bind(id, me, nextDue(d, last, chk), last, chk, now, await seal(env, 'push|' + id, d)).run();
+      return { id };
+    }
+    if (!PUSHID.test(body.id || '')) throw new Fail(400, 'Demande invalide.');
+    if (name === 'push-off') { await db.prepare('DELETE FROM push WHERE id=? AND owner=?').bind(body.id, me).run(); return { ok: true }; }
+    const r = await db.prepare('SELECT blob FROM push WHERE id=? AND owner=?').bind(body.id, me).first(), d = r && await unseal(env, 'push|' + body.id, r.blob);
+    if (!d) throw new Fail(404, 'Notifications à réactiver dans Réglages.', 'push');
+    const st = await pushPost(env, d.sub, { title: 'Ma Doua', body: 'Les notifications fonctionnent.', tag: 'test', tab: 'settings' });
+    if (st === 404 || st === 410) { await pushDrop(env, body.id); throw new Fail(404, 'Cet appareil n’accepte plus les notifications. Désactive-les puis réactive-les.', 'push'); }
+    if (st < 200 || st > 299) throw new Fail(502, 'Le service de notifications a refusé l’envoi (erreur ' + st + ').', 'push');
+    return { ok: true };
+  } catch (e) { if (e instanceof Fail) throw e; console.error('push', name, String((e && e.message) || e).slice(0, 160)); throw new Fail(503, 'Les notifications ne répondent pas. Réessaie dans un instant.', 'push'); }
+}
+// Lecture rapide du calendrier : seuls les cours de la période sont analysés, pour rester dans l'offre gratuite.
+function nearEvents(text, from, to) {
+  const out = [], ymd = t => new Date(t).toISOString().slice(0, 10).replace(/-/g, ''), lo = ymd(from - 864e5), hi = ymd(to + 864e5);
+  const when = l => { const m = l && /^([^:]*):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)?(Z)?/.exec(l); if (!m) return 0; const u = Date.UTC(+m[2], m[3] - 1, +m[4], +m[5], +m[6], +(m[7] || 0)); return m[8] ? u : /TZID/i.test(m[1]) && !/Europe\/Paris/i.test(m[1]) ? 0 : fromParis(u); };
+  for (let i = 0; (i = text.indexOf('BEGIN:VEVENT', i)) >= 0;) {
+    const z = text.indexOf('END:VEVENT', i); if (z < 0) break; const raw = text.slice(i, z); i = z;
+    const d = /DTSTART[^:\r\n]*:(\d{8})/.exec(raw); if (!d || d[1] < lo || d[1] > hi) continue;
+    const b = raw.replace(/\r?\n[ \t]/g, ''); if (/^(?:RRULE|RDATE|RECURRENCE-ID|STATUS:CANCELLED)/m.test(b)) continue;
+    const get = n => (new RegExp('^' + n + '((?:;[^:\\r\\n]*)?:[^\\r\\n]*)', 'm').exec(b) || [])[1], val = n => { const l = get(n); return l ? l.slice(l.indexOf(':') + 1).replace(/\\([nN,;\\])/g, (_, c) => c === 'n' || c === 'N' ? '\n' : c).trim() : ''; };
+    const s = when(get('DTSTART')), e = when(get('DTEND')) || s + 36e5; if (!s || e <= from || s >= to) continue;
+    out.push({ u: 'u|' + val('UID'), t: val('SUMMARY') || 'Cours', p: val('LOCATION').slice(0, 80), s, e });
+  }
+  return out;
+}
+// Compare le calendrier de la fac au dernier état connu, met cet état à jour et renvoie les messages utiles.
+function pushDiff(d, list, now, to) {
+  const uid = new Map(list.map(x => [x.u, x])), key = new Map(list.map(x => [x.s + '|' + x.t, x])), known = new Set(d.hide), used = new Set(), keep = [], gone = [], msgs = []; let looked = 0;
+  for (const e of d.ev) {
+    known.add(e.k); known.add(e.s + '|' + e.t); if (e.e <= now) continue;
+    const m = uid.get(e.k) || key.get(e.k) || (e.k && key.get(e.s + '|' + e.t)); if (m) used.add(m);
+    if (e.m || e.s <= now || e.s >= to) { keep.push(e); continue; }
+    looked++; if (!m) { gone.push(e); continue; }
+    if (m.s !== e.s) msgs.push(['Cours déplacé', e.t + ' : ' + dayName(m.s, now) + ' à ' + clock(m.s) + (m.p ? ', ' + m.p : '') + ' (avant : ' + dayName(e.s, now) + ' à ' + clock(e.s) + ')']);
+    else if (m.p !== e.p && m.p) msgs.push([e.p ? 'Salle changée' : 'Salle indiquée', e.t + ', ' + dayName(e.s, now) + ' à ' + clock(e.s) + ' : ' + m.p + (e.p ? ' (avant : ' + e.p + ')' : '')]);
+    keep.push({ ...e, s: m.s, e: m.e, p: m.p });
+  }
+  // Beaucoup de cours disparus d'un coup : plutôt un calendrier incomplet, donc on garde tout sans alerter.
+  if (gone.length > 3 && gone.length > looked / 2) keep.push(...gone);
+  else for (const e of gone) msgs.push(['Cours retiré', e.t + ', ' + dayName(e.s, now) + ' à ' + clock(e.s) + ', n’est plus dans l’emploi du temps.']);
+  for (const x of list) if (!used.has(x) && x.s > now && !known.has(x.u) && !known.has(x.s + '|' + x.t)) { keep.push({ k: x.u, t: x.t.slice(0, 100), p: x.p, s: x.s, e: x.e }); msgs.push(['Cours ajouté', x.t.slice(0, 100) + ', ' + dayName(x.s, now) + ' à ' + clock(x.s) + (x.p ? ', ' + x.p : '')]); }
+  d.ev = keep.sort((a, b) => a.s - b.s).slice(0, 250);
+  return msgs.length > 1 ? [{ title: msgs.length + ' changements dans ton emploi du temps', body: msgs.slice(0, 3).map(m => m.join(' : ')).join('\n'), tag: 'edt' + now }] : msgs.map(m => ({ title: m[0], body: m[1], tag: 'edt' + now }));
+}
+async function pushChanges(d, now) {
+  const text = await (await calendar({ url: d.ical })).text(), to = now + 14 * 864e5; if (!/END:VCALENDAR\s*$/.test(text.slice(-200))) return [];
+  const list = nearEvents(text, now, to); return list.length ? pushDiff(d, list, now, to) : [];
+}
+function pushTimed(d, last, now) {
+  const out = [];
+  if (d.lead) for (const e of d.ev) { const at = e.s - d.lead * 6e4; if (at > last && at <= now && e.s > now - 6e4) { const n = Math.max(0, Math.round((e.s - now) / 6e4)); out.push({ title: (n ? 'Dans ' + (n === 60 ? '1 h' : n + ' min') : 'Maintenant') + ' : ' + e.t, body: (e.p ? e.p + ' · ' : '') + clock(e.s) + ' – ' + clock(e.e), tag: 'c' + e.s }); } }
+  if (d.morn >= 0) { const at = mornAt(d, now), l = d.ev.filter(e => parisDay(e.s) === parisDay(now) && e.e > now); if (at > last && at <= now && now - at < 72e5 && l.length) out.push({ title: 'Ta journée : ' + l.length + ' cours', body: 'De ' + clock(l[0].s) + ' à ' + clock(Math.max(...l.map(e => e.e))) + '. Premier cours : ' + l[0].t + (l[0].p ? ', ' + l[0].p : '') + '.', tag: 'jour', tab: 'home' }); }
+  return out.slice(0, 5);
+}
+// Chaque minute : seules les lignes dont l'heure est venue sont lues. La ligne est réservée avant l'envoi, donc jamais de doublon.
+async function pushTick(env, now) {
+  if (!env.MEM) return; const db = env.MEM; let read = false;
+  const rows = (await db.prepare('SELECT id,last,chk,upd,blob FROM push WHERE due<=? ORDER BY due LIMIT 4').bind(now).all()).results;
+  for (const r of rows) {
+    try {
+      const d = await unseal(env, 'push|' + r.id, r.blob); if (!d) { await pushDrop(env, r.id); continue; }
+      let out = [], chk = r.chk, blob = r.blob;
+      if (d.ical && d.chg && chk <= now && !read) { read = true; chk = nextCheck(now); try { out = await pushChanges(d, now); blob = await seal(env, 'push|' + r.id, d); } catch (e) { console.error('push edt', String((e && e.message) || e).slice(0, 80)); } }
+      out.push(...pushTimed(d, r.last, now));
+      const ok = await db.prepare('UPDATE push SET last=?, chk=?, due=?, blob=? WHERE id=? AND upd=? AND last=?').bind(now, chk, nextDue(d, now, chk), blob, r.id, r.upd, r.last).run(); if (!ok.meta.changes) continue;
+      for (const m of out) { const st = await pushPost(env, d.sub, m); if (st === 404 || st === 410) { await pushDrop(env, r.id); break; } }
+    } catch (e) { console.error('push tick', String((e && e.message) || e).slice(0, 120)); }
+  }
+}
+
 // ---------- Entrée ----------
 const SERVICES = { grades, moodle, course, activity, file: moodleFile, doc: moodleDoc, mascol, mails: anyMails, mail: anyMail, part: anyFile };
 const ipOf = r => r.headers.get('CF-Connecting-IP') || 'x';
@@ -800,12 +941,12 @@ async function api(request, env, name) {
   try {
     if (request.method !== 'POST') throw new Fail(405, 'Méthode refusée.');
     if (request.headers.get('Origin') !== new URL(request.url).origin) throw new Fail(403, 'Origine refusée.');
-    const raw = await readText(request, name === 'ai' || name.startsWith('mem') ? 600000 : 8000, 'Demande trop longue.');
+    const raw = await readText(request, name === 'ai' || name.startsWith('mem') ? 600000 : name.startsWith('push') ? 150000 : 8000, 'Demande trop longue.');
     let body; try { body = JSON.parse(raw || '{}') || {}; } catch { throw new Fail(400, 'Demande invalide.'); }
     let out;
     if (name === 'calendar') { await quota(env, 'calendar|' + ipOf(request)); out = await calendar(body); }
     else if (AIPATHS.includes(name)) out = await assistant(request, env, name, body, headers);
-    else if (name === 'logout') { clearSession(headers, body.all === true); out = { ok: true }; }
+    else if (name === 'logout') { clearSession(headers, body.all === true); await pushDrop(env, body.push); out = { ok: true }; }
     else if (name === 'login') {
       const s = { u: String(body.u || '').trim(), p: String(body.p || ''), g: b64(crypto.getRandomValues(new Uint8Array(12))), t: 0, jar: {}, before: '{}' };
       await quota(env, 'login|' + ipOf(request));
@@ -826,6 +967,11 @@ async function api(request, env, name) {
       if (!s) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
       await quota(env, name + '|' + s.g + '|' + s.u);
       out = await memory(env, s.u, name, body, readCookies(request));
+    } else if (PUSHES.includes(name)) {
+      const s = await openSession(request, env);
+      if (!s) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
+      await quota(env, name + '|' + s.g + '|' + s.u);
+      out = await pushApi(env, s.u, name, body);
     } else throw new Fail(404, 'Introuvable.');
     if (out instanceof Response) { for (const [k, v] of out.headers) headers.set(k, v); return new Response(out.body, { headers }); }
     return Response.json(out, { headers });
@@ -837,6 +983,7 @@ async function api(request, env, name) {
   }
 }
 export default {
+  async scheduled(event, env) { await pushTick(env, Date.now()); },
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path.startsWith('/api/')) return api(request, env, path.slice(5));
