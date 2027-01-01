@@ -19,7 +19,7 @@ left:'<path d="m15 5-7 7 7 7"/>',right:'<path d="m9 5 7 7-7 7"/>',up:'<path d="m
 edit:'<path d="m4 20 1-5L16 4l4 4L9 19z"/>',trash:'<path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7"/>',
 out:'<path d="M8 16 17 7M9 7h8v8"/>',folder:'<path d="M3 7a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 chat:'<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"/>',check:'<rect x="4" y="4" width="16" height="16" rx="5"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
-book:'<path d="M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2zm0 0v14"/>'};
+close:'<path d="m7 7 10 10M17 7 7 17"/>',book:'<path d="M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2zm0 0v14"/>'};
 const ico = n => '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true">' + P[n] + '</svg>';
 const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const DEFAULTS = [
@@ -376,7 +376,7 @@ function settings(){
     ? '<p class="small muted mt">Lien enregistré sur cet appareil. ' + official.length + ' cours en mémoire.</p>' + resetBar() + (syncError ? '<p class="error">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn" data-action="sync"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Actualisation…' : 'Actualiser') + '</button><button class="btn danger" data-action="unlink">Retirer le lien</button></div>'
     : '<ol><li>Ouvre ton emploi du temps Lyon 1 sur ordinateur.</li><li>Cherche l’export, puis « Générer URL ».</li><li>Copie le lien et colle-le ici.</li></ol><form id="icalForm" novalidate><label>Lien iCal<input id="icalUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://…univ-lyon1.fr/…" value="' + esc(draft) + '"></label>' + (syncError ? '<p class="error" role="alert">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Vérification…' : 'Connecter') + '</button><a class="btn soft" href="https://edt.univ-lyon1.fr/portal/planning/calendar" target="_blank" rel="noopener noreferrer">Ouvrir l’EDT</a></div></form>';
   const acc = account ? '<h2>Compte Lyon 1</h2><p class="small muted mt">Connecté avec ' + esc(account) + '. Moodle se met à jour seulement quand tu ouvres son onglet.</p><div class="actions"><button class="btn" data-action="refreshAll">Actualiser notes et mails</button><button class="btn danger" data-action="logout">Se déconnecter</button></div>' : askLogin('Compte Lyon 1') + (bye ? '<p class="small muted mt">Déconnexion précédente en attente du réseau.</p>' : '');
-  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + pushCard() + aiCard() + memCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div>' + moodPick() + '</section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare. Si tu actives les notifications, ton lien iCal et tes prochains cours y sont aussi gardés, chiffrés, pour te prévenir appli fermée.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
+  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + pushCard() + aiCard() + memCard() + useCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div>' + moodPick() + '</section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare. Si tu actives les notifications, ton lien iCal et tes prochains cours y sont aussi gardés, chiffrés, pour te prévenir appli fermée.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
 }
 
 // ---------- Compte et services Lyon 1 ----------
@@ -384,7 +384,8 @@ const askLogin = t => '<h2>' + esc(t) + '</h2><p class="muted small mt">Connecte
 // Numéro de session : il change à chaque connexion ou déconnexion. Une réponse de l'ancienne session est jetée.
 let gen = 0, bye = read('bye', ''), line = Promise.resolve();
 const flights = new Set(), JARRED = ['grades','moodle','course','activity','file','doc','mascol'];
-function newSession(){ gen++; for (const c of flights) c.abort(); flights.clear(); chain = Promise.resolve(); gathering = ''; for (const k of Object.keys(loading)) delete loading[k]; }
+let use = null, useErr = '', useBusy = false, useAt = 0;
+function newSession(){ use = null; useErr = ''; useAt = 0; gen++; for (const c of flights) c.abort(); flights.clear(); chain = Promise.resolve(); gathering = ''; for (const k of Object.keys(loading)) delete loading[k]; }
 // Les services qui partagent les cookies de la fac passent l'un après l'autre, même avec deux fenêtres ouvertes.
 const inTurn = f => navigator.locks && navigator.locks.request ? navigator.locks.request('ma-doua-jar', f) : (line = line.then(f, f));
 const oops = (m, code) => Object.assign(new Error(m), {code});
@@ -1280,7 +1281,7 @@ function memChange(m, v, src, sure){
   const at = src ? src.at : Date.now(), old = at < (m.dat || 0), other = v.date && (!m.date || (v.day ? !sameDay(v.date, m.date) : v.date !== m.date));
   if (other && old && m.date) return n;
   if (other && m.date && !(m.day && !v.day && sameDay(v.date, m.date)) && (m.lock || sure < 1 || sure < m.conf)) { n.doute = {t:'Autre date trouvée : ' + dateTxt(v.date, v.day), date:v.date, day:!!v.day, fin:v.fin || 0}; return n; }
-  if (other) { if (m.date) n.hist = [...n.hist, {at:Date.now(), t:'Date : ' + dateTxt(m.date, m.day) + ' → ' + dateTxt(v.date, v.day), s:src ? src.label : ''}].slice(-12); n.date = v.date; n.day = !!v.day; n.fin = v.fin || 0; n.conf = sure; n.dat = at; n.doute = v.doute || null; if (n.st !== 'actif') n.st = 'actif'; }
+  if (other) { if (m.date) n.hist = [...n.hist, {at:Date.now(), t:'Date : ' + dateTxt(m.date, m.day) + ' → ' + dateTxt(v.date, v.day), s:src ? src.label : ''}].slice(-12); n.date = v.date; n.day = !!v.day; n.fin = v.fin || 0; n.conf = sure; n.dat = at; n.doute = v.doute || null; if (n.st !== 'actif' && !(m.lock && m.date)) n.st = 'actif'; }
   else if (v.date && sure > n.conf) n.conf = sure;
   if (v.txt && v.txt !== m.txt && !old && !m.lock && sure > 0) { n.txt = v.txt; delete n.v; }
   if (v.imp > n.imp) n.imp = v.imp;
@@ -1488,7 +1489,7 @@ async function talkAi(body, stop){
 // ----- Lien avec l'agenda -----
 const memWhen = m => m.day ? {start:m.date, end:add(new Date(m.date), 1).getTime(), all:true} : m.fin ? {start:m.date, end:m.fin} : m.cat === 'devoir' ? {start:m.date - 18e5, end:m.date} : {start:m.date, end:m.date + 36e5};
 function memFix(m, v){
-  const n = {...m, ...v, lock:true, doute:null, dat:Date.now(), hist:m.hist.slice()}, say = t => n.hist.push({at:Date.now(), t, s:'Toi'}); delete n.v; n.away = false;
+  const n = {...m, ...v, lock:true, doute:null, dat:Date.now(), hist:m.hist.slice()}, say = t => n.hist.push({at:Date.now(), t, s:'Toi'}); delete n.v; n.away = false; if (v.st) n.nope = !!v.nope;
   if ('date' in v && (v.date !== m.date || !!v.day !== !!m.day)) { say('Date : ' + dateTxt(m.date, m.day) + ' → ' + dateTxt(v.date, v.day)); n.conf = 2; }
   if (v.titre && v.titre !== m.titre) say('Titre corrigé'); if (v.st && v.st !== m.st) say('Statut : ' + STS[v.st]);
   n.hist = n.hist.slice(-12); return n;
@@ -1523,16 +1524,65 @@ function memState(){
 const memLine = () => { if (!account) return ''; const s = memState(); return '<button class="memline" data-tab="memory"><i class="memdot ' + s[0] + '"></i>' + esc(s[1]) + '</button>'; };
 function memRow(m){
   const st = stOf(m), tag = m.doute ? '<b class="tag">À vérifier</b>' : m.conf < 1 ? '<b class="tag">Incertain</b>' : '';
-  return '<button class="filerow' + (st === 'actif' ? '' : ' past') + '" data-mem="' + m.id + '">' + '<span class="chip">' + ico(CICO[m.cat]) + '</span><span><strong>' + esc(m.titre) + '</strong><span class="small muted">' + esc([CATS[m.cat], m.date ? dateTxt(m.date, m.day) : '', m.mat, st === 'actif' ? '' : STS[st]].filter(Boolean).join(' · ')) + '</span>' + tag + '</span><span class="tail">' + ico('right') + '</span></button>';
+  return '<button class="filerow' + (st === 'actif' ? '' : ' past') + '" data-mem="' + m.id + '">' + '<span class="chip">' + ico(CICO[m.cat]) + '</span><span><strong>' + esc(m.titre) + '</strong><span class="small muted">' + esc([CATS[m.cat], m.date ? dateTxt(m.date, m.day) : '', m.mat, m.nope ? 'Pas important' : st === 'actif' ? '' : STS[st]].filter(Boolean).join(' · ')) + '</span>' + tag + '</span><span class="tail">' + ico('right') + '</span></button>';
 }
 function memHome(){
   if (!mem.on) return ''; const end = Date.now() + 14 * 864e5, l = live().filter(m => m.date && m.date < end && m.cat !== 'changement' && stOf(m) === 'actif').sort((a, b) => a.date - b.date).slice(0, 4);
-  return l.length ? '<section class="card wide"><div class="head"><h2>À ne pas oublier</h2><button class="textbtn" data-tab="memory">Tout voir</button></div>' + l.map(memRow).join('') + '</section>' : '';
+  return l.length ? '<section class="card wide"><div class="head"><h2>À ne pas oublier</h2><button class="textbtn" data-tab="memory">Tout voir</button></div>' + l.map(memTodo).join('') + '</section>' : '';
+}
+// Accueil : rond = fait, croix = pas important. La fiche reste dans la mémoire, pour que l'IA ne la recrée pas.
+function memTodo(m){
+  const t = esc(m.titre), b = (k, c, n, x) => '<button class="' + c + '" data-todo="' + k + '" data-id="' + m.id + '" aria-label="' + n + ' : ' + t + '">' + x + '</button>';
+  return '<div class="todo">' + b('done', 'todotick', 'Marquer comme fait', '<i></i>') + memRow(m).replace(/<span class="tail">.*$/, '</button>') + b('nope', 'iconbtn', 'Pas important', ico('close')) + '</div>';
+}
+async function todoDo(k, id, b){
+  const m = souv.get(id), row = b.closest('.todo'); if (!m || m.gone || !row || row.dataset.busy) return;
+  row.dataset.busy = '1'; row.classList.add(k); await new Promise(r => setTimeout(r, calm.matches ? 0 : 280));
+  const show = x => { souv.set(id, x); memTell(); }, n = memFix(m, {st:'termine', nope:k === 'nope'}); show(n);
+  const job = memPut([n]).then(() => true, e => { show(m); notify(e.message); return false; });
+  notify(k === 'nope' ? 'Retiré de la liste' : 'C’est fait', async () => { if (!await job) return; show({...m}); try { await memPut([{...m}]); notify('Remis dans la liste'); } catch (e) { show(n); notify(e.message); } });
 }
 function memCard(){
   if (!account) return ''; const s = memState(), n = live().length;
   const two = '<p class="lbl">IA d’analyse</p>' + (ai2 ? '<p class="small muted">' + esc(AIS[ai2.v][0]) + '</p><select id="ai2Model" aria-label="Modèle d’analyse">' + ai2.models.map(m => '<option' + (m === ai2.model ? ' selected' : '') + '>' + esc(m) + '</option>').join('') + '</select><div class="actions"><button class="btn soft" data-action="ai2Off">Revenir à Cloudflare</button></div>' : '<p class="small muted">Cloudflare, inclus et sans clé. Elle trie et résume, l’assistant discute avec toi. Si elle atteint sa limite du jour, l’IA de l’assistant prend le relais.</p><div class="actions"><button class="btn soft" data-action="ai2Key">Utiliser une autre clé</button></div>');
   return '<section class="card"><h2>Mémoire de l’IA</h2><p class="small muted mt"><i class="memdot ' + s[0] + '"></i>' + esc(s[1]) + (mem.on ? ' · ' + n + (n > 1 ? ' infos' : ' info') : '') + '</p>' + (mem.on ? '' : '<p class="small muted mt">Elle retient tes devoirs, contrôles, colles et annonces, avec leur source. Tes nouveaux mails utiles sont lus par une IA pour en tirer ces infos.</p>') + '<div class="actions">' + (mem.on ? '<button class="btn" data-tab="memory">Ouvrir</button>' : '<button class="btn" data-action="memOn">Activer</button>') + '</div>' + (mem.on ? two : '') + '</section>';
+}
+// ---------- Utilisation des IA : compteurs du jour, tous appareils confondus ----------
+async function loadUse(force){
+  if (!account || demoing || useBusy || (!force && Date.now() - useAt < 3e4)) return;
+  const g = gen; useBusy = true; usePaint();
+  try { const r = await api('mem-use'); if (g === gen) { use = r; useErr = ''; } }
+  catch (e) { if (g === gen) { if (e.code === 'login') { forget(); render(); } else useErr = e.message; } }
+  finally { useBusy = false; if (g === gen) useAt = Date.now(); usePaint(); }
+}
+const usePaint = () => { const b = $('useBody'), r = $('useGo'); if (b) b.innerHTML = useBody(); if (r) { r.disabled = useBusy; r.textContent = useBusy ? 'Actualisation…' : 'Actualiser'; } };
+// Limites gratuites de Gemini observées fin décembre 2026 : remplacées par la vraie valeur dès que Google la donne.
+const geminiTop = m => /flash-lite/.test(m) ? 500 : /flash/.test(m) ? 20 : 0;
+function useRow(name, right, part, note){
+  return '<div class="use"><div class="usetop"><strong>' + esc(name) + '</strong><span>' + esc(right) + '</span></div>' + (part >= 0 ? '<span class="meter' + (part >= .85 ? ' low' : '') + '" aria-hidden="true"><i style="width:' + Math.round(Math.min(1, part) * 100) + '%"></i></span>' : '') + '<span class="small muted">' + esc(note) + '</span></div>';
+}
+function useBody(){
+  if (!use) return useErr ? '<p class="error" role="alert">' + esc(useErr) + '</p>' : '<p class="small muted mt">Chargement…</p>';
+  const c = use.cf, asks = n => nf(n) + (n > 1 ? ' demandes' : ' demande'), back = t => 'repart à zéro à ' + hm(t), cut = t => 'Limite atteinte à ' + hm(t), part = c.hit ? 1 : c.x / c.top;
+  let h = useRow('Cloudflare', c.hit ? 'Épuisé' : '≈ ' + Math.round(part * 100) + ' % utilisé', part, (c.hit ? cut(c.hit) : '≈ ' + nf(c.x) + ' neurones sur ' + nf(c.top) + ' · ' + asks(c.n)) + ' · ' + back(c.reset));
+  for (const k of use.keys) {
+    const l = k.models.slice(); if (ai && ai.v === k.v) for (const m of [spareOf(), ai.model]) if (m && !l.some(x => x.model === m)) l.unshift({model:m, n:0, top:-1, rest:-1, hit:0, at:0});
+    if (!l.length) h += useRow(AIS[k.v][0], 'Pas utilisé', -1, 'Aucune demande aujourd’hui');
+    for (const m of l) {
+      const name = AIS[k.v][0] + ' · ' + m.model.replace(/^(models\/|openai\/)/, '').replace(/^gemini-/, '');
+      if (k.v === 'groq' && m.top > 0 && m.rest >= 0) { h += useRow(name, m.rest ? nf(m.rest) + ' restantes' : 'Épuisé', 1 - m.rest / m.top, 'Chiffre de Groq à ' + hm(m.at) + ' · ' + nf(m.top) + ' demandes par jour'); continue; }
+      const sure = m.top > 0, top = sure ? m.top : k.v === 'gemini' ? geminiTop(m.model) : 0, left = Math.max(0, top - m.n);
+      if (m.hit) h += useRow(name, 'Épuisé', 1, cut(m.hit) + ' · ' + back(k.reset));
+      else if (top) h += useRow(name, '≈ ' + nf(left) + (left > 1 ? ' restantes' : ' restante'), m.n / top, asks(m.n) + ' sur ' + (sure ? '' : 'environ ') + nf(top) + ' · ' + back(k.reset));
+      else h += useRow(name, asks(m.n), -1, 'Limite inconnue · compteur : ' + back(k.reset));
+    }
+  }
+  if (!use.keys.some(k => k.v === 'groq')) h += useRow('Groq', 'Pas connecté', -1, 'Son quota s’affichera ici si tu l’ajoutes.');
+  return (useErr ? '<p class="error" role="alert">' + esc(useErr) + '</p>' : '') + h;
+}
+function useCard(){
+  if (!account) return ''; setTimeout(loadUse, 0);
+  return '<section class="card"><h2>Utilisation des IA</h2><div id="useBody">' + useBody() + '</div><p class="small muted mt">« ≈ » : estimation à partir des demandes faites par Ma Doua, tous appareils confondus.</p><div class="actions"><button class="btn soft" id="useGo" data-action="useLoad"' + (useBusy ? ' disabled' : '') + '>' + (useBusy ? 'Actualisation…' : 'Actualiser') + '</button></div></section>';
 }
 function memScreen(){
   if (!account) return guard('Mémoire', 'Ce que l’IA retient');
@@ -1553,8 +1603,8 @@ function memOpen(id){
   const cal = m.st === 'annule' ? e ? act('off', 'Retirer de l’agenda', ' ') : '' : e ? e.start !== w.start ? act('sync', 'Mettre l’agenda à jour', ' ') : '' : m.date && st === 'actif' && m.cat !== 'changement' ? act('add', 'Ajouter à l’agenda', ' ') : '';
   const src = m.src.map(s => { const x = s.k === 'mail' && data.mails && data.mails.list.find(y => mailKey(y) === s.ref), to = s.k === 'moodle' && moodleTo(s.url), go1 = x ? ' data-mail="' + esc(x.uid) + '"' : to && to.act ? ' data-act="' + esc(to.act) + '" data-title="' + esc(m.titre) + '"' : '', body = '<span class="chip">' + ico(s.k === 'mail' ? 'mails' : s.k === 'moodle' ? 'moodle' : s.k === 'edt' ? 'agenda' : 'chat') + '</span><span><strong>' + esc(s.label) + '</strong><span class="small muted">' + esc((s.sub ? s.sub + ' · ' : '') + dateTxt(s.at, s.k !== 'mail')) + '</span>' + (s.q ? '<span class="small muted">« ' + esc(s.q) + ' »</span>' : '') + '</span>'; return go1 ? '<button class="filerow"' + go1 + '>' + body + '<span class="tail">' + ico('right') + '</span></button>' : '<div class="filerow">' + body + '</div>'; }).join('');
   sheet(m.titre, CATS[m.cat] + (m.mat ? ' · ' + m.mat : ''), (m.doute ? '<div class="doubt"><p><strong>À vérifier.</strong> ' + esc(m.doute.t) + '.</p><div class="actions">' + (m.doute.date ? act('take', 'Prendre cette date', ' ') : m.doute.off ? act('cancel', 'Marquer annulé', ' ') : '') + act('keep', 'Garder ma fiche') + '</div></div>' : '')
-    + (m.date ? '<p class="mt"><strong>' + cap(fmt(m.date, {weekday:'long', day:'numeric', month:'long'})) + (m.day ? '' : ' à ' + hm(m.date)) + '</strong></p>' : '') + (m.txt ? '<p class="mt">' + esc(m.txt) + '</p>' : '') + '<p class="small muted mt">' + STS[st] + ' · ' + SURE[m.conf] + (m.lock ? ' · vérifié par toi' : '') + ' · créé le ' + dateTxt(m.made, true) + ' · actualisé le ' + dateTxt(m.upd) + '</p>'
-    + '<div class="actions">' + cal + act('edit', 'Corriger') + (m.st === 'actif' ? st === 'actif' ? act('done', 'Terminé') : '' : act('redo', 'Réactiver')) + act('del', 'Supprimer', 'danger') + '</div>'
+    + (m.date ? '<p class="mt"><strong>' + cap(fmt(m.date, {weekday:'long', day:'numeric', month:'long'})) + (m.day ? '' : ' à ' + hm(m.date)) + '</strong></p>' : '') + (m.txt ? '<p class="mt">' + esc(m.txt) + '</p>' : '') + '<p class="small muted mt">' + (m.nope ? 'Pas important' : STS[st]) + ' · ' + SURE[m.conf] + (m.lock ? ' · vérifié par toi' : '') + ' · créé le ' + dateTxt(m.made, true) + ' · actualisé le ' + dateTxt(m.upd) + '</p>'
+    + '<div class="actions">' + cal + act('edit', 'Corriger') + (m.st === 'actif' ? st === 'actif' ? act('done', 'Terminé') + act('nope', 'Pas important') : '' : act('redo', 'Réactiver')) + act('del', 'Supprimer', 'danger') + '</div>'
     + '<h3 class="mt16">Source</h3>' + (src || '<p class="small muted">Ajouté par toi.</p>') + (m.hist.length ? '<h3 class="mt16">Modifications</h3>' + m.hist.slice().reverse().map(x => '<p class="small mt">' + esc(x.t) + '<span class="muted"> · ' + esc((x.s ? x.s + ', ' : '') + dateTxt(x.at, true)) + '</span></p>').join('') : ''));
 }
 async function memDo(k, id){
@@ -1562,14 +1612,16 @@ async function memDo(k, id){
   if (k === 'edit') { memEditing = id; $('memTitre').value = m.titre; $('memType').value = m.cat; $('memMat').value = m.mat; $('memDay').value = m.date ? localIso(m.date).slice(0, 10) : ''; $('memHour').value = m.date && !m.day ? localIso(m.date).slice(11) : ''; $('memTxt').value = m.txt; $('memSt').value = m.st; $('memError').textContent = ''; $('memDialog').showModal(); return; }
   if (k === 'del' && !confirm('Supprimer ce souvenir ? L’IA ne s’en servira plus.')) return;
   let n = m;
-  if (k === 'del') n = {id, gone:true}; else if (k === 'done') n = memFix(m, {st:'termine'}); else if (k === 'redo') n = memFix(m, {st:'actif'}); else if (k === 'keep') n = {...m, doute:null, lock:true}; else if (k === 'cancel') n = memFix(m, {st:'annule'}); else if (k === 'take') n = memFix(m, {date:m.doute.date, day:m.doute.day, fin:m.doute.fin || 0});
+  if (k === 'del') n = {id, gone:true}; else if (k === 'done') n = memFix(m, {st:'termine'}); else if (k === 'nope') n = memFix(m, {st:'termine', nope:true}); else if (k === 'redo') n = memFix(m, {st:'actif'}); else if (k === 'keep') n = {...m, doute:null, lock:true}; else if (k === 'cancel') n = memFix(m, {st:'annule'}); else if (k === 'take') n = memFix(m, {date:m.doute.date, day:m.doute.day, fin:m.doute.fin || 0});
   else {
     const w = m.date && memWhen(m), e = m.ev && events.find(x => evId(x) === m.ev); if (k === 'add' && (m.conf < 1 || m.doute) && !confirm('Cette date est à vérifier. L’ajouter quand même à ton agenda ?')) return;
     if (k === 'off' && e) { removeEvent(e); n = {...m, ev:''}; } else if (k === 'sync' && e) { changeEvent(e, {...w, all:!!w.all}); n = {...m}; }
     else if (k === 'add') { const same = events.find(x => x.start === w.start && !x.all && alike(x.title, m.titre + ' ' + m.mat) >= .5); n = {...m, ev:same ? evId(same) : 'p' + addEvent({...w, title:m.titre, note:m.txt}).id}; if (same) notify('Déjà dans ton agenda'); }
     saveEvents(); if (k !== 'add' || $('toast').textContent !== 'Déjà dans ton agenda') notify('Agenda mis à jour');
   }
-  try { await memPut([n]); if (k === 'del') { $('sheet').close(); notify('Souvenir supprimé'); } else memOpen(id); } catch (e) { notify(e.message); }
+  // Supprimer retient aussi les échéances Moodle liées, sinon elles reviendraient à la prochaine lecture.
+  const also = k === 'del' ? m.src.filter(s => s.k === 'moodle' && s.ref !== id).map(s => ({id:s.ref, gone:true})) : [];
+  try { await memPut([n, ...also]); if (k === 'del') { $('sheet').close(); notify('Souvenir supprimé'); } else memOpen(id); } catch (e) { notify(e.message); }
 }
 async function memSave1(){
   try {
@@ -1777,7 +1829,7 @@ addEventListener('popstate', () => {
   const t = location.hash.slice(1) || 'home'; if (SCREENS[t] && t !== tab) go(t, true);
 });
 let timer;
-function notify(m){ const t = $('toast'); t.textContent = m; if (t.showPopover) { try { if (t.matches(':popover-open')) t.hidePopover(); t.showPopover(); } catch {} } void t.offsetWidth; t.classList.add('show'); clearTimeout(timer); timer = setTimeout(() => t.classList.remove('show'), 3200); }
+function notify(m, back){ const t = $('toast'); t.textContent = m; if (back) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Annuler'; b.onclick = () => { b.remove(); t.classList.remove('show'); back(); }; t.append(b); } if (t.showPopover) { try { if (t.matches(':popover-open')) t.hidePopover(); t.showPopover(); } catch {} } void t.offsetWidth; t.classList.add('show'); clearTimeout(timer); timer = setTimeout(() => { t.classList.remove('show'); const b = t.querySelector('button'); if (b) b.remove(); }, back ? 6000 : 3200); }
 
 const darkQuery = matchMedia('(prefers-color-scheme: dark)');
 const isDark = () => theme === 'dark' || (theme === 'auto' && darkQuery.matches);
@@ -1800,6 +1852,7 @@ const ACTIONS = {
   async memOff(){ try { await api('mem-state', {on:false}); mem.on = false; memKeep(); memPaint(); notify('Mémoire en pause'); } catch (e) { notify(e.message); } },
   async memClear(){ if (!confirm('Supprimer tous les souvenirs, sur tous tes appareils ? La mémoire sera mise en pause.')) return; if (memBusy) { notify('Mise à jour en cours. Réessaie dans un instant.'); return; } try { const r = await api('mem-clear'); souv = new Map(); mem = {on:false, last:0, epoch:r.epoch, cur:0, known:[]}; edtq = []; write('edtq', edtq); memQ = memCat = ''; memKeep(); shown = ''; render(); notify('Mémoire vidée'); } catch (e) { notify(e.message); } },
   memNow(){ load('mails', true); memSoon(); },
+  useLoad(){ if (demoing) notify('Démo : cette action n’est pas disponible.'); else loadUse(true); },
   ai2Key(){ aiSlot = 2; $('aiError').textContent = ''; $('aiKey').value = ''; aiForm(ai2 ? ai2.v : 'groq'); $('aiDialog').showModal(); },
   async ai2Off(){ try { await api('ai-off', {slot:2}); ai2 = null; localStorage.removeItem('ma-doua-ai2'); render(); notify('Analyse par Cloudflare'); } catch (e) { notify(e.message); } },
   aiKey(){ aiSlot = 1; $('aiError').textContent = ''; $('aiKey').value = ''; aiForm(ai ? ai.v : 'gemini'); $('aiDialog').showModal(); },
@@ -1857,6 +1910,7 @@ document.addEventListener('click', e => {
   else if (d.mailask) mailAsk(d.mailask, d.uid);
   else if (d.mem) memOpen(d.mem);
   else if (d.memdo) memDo(d.memdo, d.id);
+  else if (d.todo) todoDo(d.todo, d.id, b);
   else if (d.memcat !== undefined) { memCat = d.memcat; memPaint(); }
   else if (d.undo) {
     const u = undos.find(x => x.at === +d.undo), m = chat.find(x => x.at === +d.undo), kept = revert(+d.undo); if (kept < 0) return;
@@ -1986,6 +2040,7 @@ function demo(name){
   memDemo(); const m = monday(new Date()), at = (d, h, min) => new Date(m.getFullYear(), m.getMonth(), m.getDate() + d, h, min || 0).getTime(), c = (title, place, d, h, len) => ({title, place, note:'', start:at(d, h), end:at(d, h) + len * 36e5, all:false});
   events = [-7, 0, 7, 14].flatMap(w => [c('Algèbre CM','Amphi Jordan',w,8,1.5), c('Analyse TD','Braconnier 12',w,10,2), c('Physique CM','Amphi Ampère',w+1,9,2), c('Informatique TP','Nautibus TP3',w+1,14,3), c('Analyse CM','Amphi Jordan',w+2,8,1.5), c('Anglais TD','Quai 43',w+2,18,2), c('Algèbre TD','Braconnier 7',w+3,10,2), c('Sport','Halle Lavoisier',w+3,10,2), c('Informatique CM','Amphi Thémis',w+4,14,1.5)]).sort((a, b) => a.start - b.start);
   official = events; mine = []; patches = {}; ical = 'demo'; synced = Date.now(); account = 'demo';
+  { const h = new Date().setMinutes(0, 0, 0); use = {cf:{n:37, x:2389, top:10000, hit:0, reset:h + 36e5 * 5}, keys:[{v:'gemini', reset:h + 36e5 * 9, models:[{model:'gemini-flash-latest', n:18, x:0, top:-1, rest:-1, hit:0, at:h}, {model:'gemini-flash-lite-latest', n:42, x:0, top:-1, rest:-1, hit:0, at:h}]}]}; }
   data.grades = {...parseTomuss({sem:'2026/Automne', raw:TOMUSS_SAMPLE}), at:Date.now()}; seen = []; { const g = (id, name, value) => ({id, type:'note', num:true, name, value, max:20, avg:10.8, med:11, rank:[9, 30], rankGrp:null, date:'20261203', w:1}); data.grades.units.push({code:'PHY1', title:'Physique 1', items:[g('p1', 'CC 1', 9), g('p2', 'TP noté', 13)]}); }
   data.mails = {unseen:2, total:250, at:Date.now(), list:[{uid:3,seen:false,at:Date.now()-36e5,subject:'Convocation aux examens de janvier',name:'Scolarité Sciences',mail:'a@b'},{uid:2,seen:false,at:Date.now()-9e7,subject:'Changement de salle pour le TD',name:'Claire Martin',mail:'a@b'},{uid:1,seen:true,at:Date.now()-2e8,subject:'Prêt à rendre bientôt',name:'BU Lyon 1',mail:'a@b'}]};
   data.moodle = {at:Date.now(), courses:[{id:1,name:'Algèbre 1',progress:60},{id:2,name:'Informatique',progress:null}], events:[{name:'Devoir maison 3',course:'Algèbre 1',at:Date.now()+2e8,url:'https://moodle.univ-lyon1.fr/'}]};

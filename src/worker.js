@@ -642,13 +642,64 @@ const AIS = { gemini: 'https://generativelanguage.googleapis.com/v1beta/openai',
 const AIKEY = '__Host-md-ai', AIKEY2 = '__Host-md-ai2', AIPATHS = ['ai', 'ai-key', 'ai-off'];
 const BEST = { gemini: [/^gemini-[\d.]+-flash$/, /flash-latest$/, /flash/], mistral: [/^mistral-medium-latest$/, /^mistral-large-latest$/, /^mistral-small-latest$/], groq: [/gpt-oss-120b/, /llama.*70b/], openrouter: [/:free$/], openai: [/^gpt-[\d.]+-mini$/, /^gpt-[\d.]+$/], anthropic: [/sonnet/, /haiku/] };
 const NOCHAT = /embed|tts|image|audio|whisper|moderation|live|realtime|veo|imagen|guard|ocr|transcri|aqa|robotics|computer|dall|sora|instruct|speech|voxtral|lyria|banana|babbage|davinci|omni-mod/i;
-async function aiCall(who, path, body, ms) {
+// ---------- Suivi des limites des IA : seulement des compteurs par jour, jamais le contenu ni la clé ----------
+const NEURONS = { '@cf/openai/gpt-oss-120b': [31818, 68182], '@cf/openai/gpt-oss-20b': [18182, 27273], '@cf/baai/bge-m3': [1075, 0] };
+const zoneOf = v => v === 'gemini' ? 'America/Los_Angeles' : 'UTC';
+const dayIn = (zone, t) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(t);
+function nextDay(zone, t) { const d = dayIn(zone, t); let x = Math.floor(t / 36e5) * 36e5 + 36e5; while (dayIn(zone, x) === d) x += 36e5; return x; }
+const keyOwner = (env, who) => ownerOf(env, 'ia|' + who.v + '|' + who.k);
+// Un compteur en panne ne doit jamais bloquer une réponse de l'IA.
+async function addUse(env, owner, zone, model, o) {
+  if (!env.MEM) return;
+  try {
+    const now = Date.now();
+    await env.MEM.prepare('INSERT INTO aiuse(owner,day,model,n,x,top,rest,hit,at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,day,model) DO UPDATE SET n=n+excluded.n, x=x+excluded.x, top=CASE WHEN excluded.top>=0 THEN excluded.top ELSE top END, rest=CASE WHEN excluded.rest>=0 THEN excluded.rest ELSE rest END, hit=MAX(hit,excluded.hit), at=excluded.at')
+      .bind(owner, dayIn(zone, now), String(model).slice(0, 120), o.n || 0, o.x || 0, o.top >= 0 ? o.top : -1, o.rest >= 0 ? o.rest : -1, o.hit ? now : 0, now).run();
+  } catch (e) { console.error('suivi ia', String((e && e.message) || e).slice(0, 120)); }
+}
+async function noteCall(env, who, model, r, j) {
+  if (!r.ok && r.status !== 429) return;
+  const o = { n: r.ok ? 1 : 0, top: -1, rest: -1, hit: false }, num = h => { const v = r.headers.get(h); return v !== null && /^\d+$/.test(v) ? +v : -1; };
+  // Groq donne le quota officiel de demandes par jour dans chaque réponse.
+  if (who.v === 'groq') { o.top = num('x-ratelimit-limit-requests'); o.rest = num('x-ratelimit-remaining-requests'); }
+  if (r.status === 429) {
+    const e = ((Array.isArray(j) ? j[0] : j) || {}).error || {}, l = Array.isArray(e.details) ? e.details.flatMap(d => (d && d.violations) || []) : [], q = l.find(x => /PerDay/i.test(x.quotaId || ''));
+    o.hit = !!q || o.rest === 0 || /per day/i.test(String(e.message || ''));
+    if (q && /^\d+$/.test(q.quotaValue || '') && /request/i.test(q.quotaId)) o.top = +q.quotaValue;
+    if (!o.hit) return;
+  }
+  await addUse(env, await keyOwner(env, who), zoneOf(who.v), model, o);
+}
+async function cfRun(env, model, input) {
+  let j;
+  try { j = await env.AI.run(model, input); }
+  catch (e) { if (/neuron|4006|allocation/i.test(String((e && e.message) || e))) await addUse(env, 'cf', 'UTC', model, { hit: true }); throw e; }
+  const u = (j && j.usage) || {}, p = NEURONS[model] || [0, 0], guess = s => Math.ceil(JSON.stringify(s || '').length / 3.5);
+  const a = u.prompt_tokens >= 0 ? u.prompt_tokens : guess(input.messages || input.text), b = u.completion_tokens >= 0 ? u.completion_tokens : p[1] ? guess(j && (j.choices || j.response)) : 0;
+  await addUse(env, 'cf', 'UTC', model, { n: 1, x: u.neurons >= 0 ? u.neurons : (a * p[0] + b * p[1]) / 1e6 }); return j;
+}
+async function usage(env, cookies) {
+  if (!env.MEM) throw new Fail(503, 'Le suivi n’est pas installé.', 'mem');
+  const now = Date.now(), read = async (owner, zone) => (await env.MEM.prepare('SELECT model,n,x,top,rest,hit,at FROM aiuse WHERE owner=? AND day=? ORDER BY n DESC LIMIT 12').bind(owner, dayIn(zone, now)).all()).results;
+  try {
+    await env.MEM.prepare('DELETE FROM aiuse WHERE at<?').bind(now - 2592e5).run();
+    const cf = await read('cf', 'UTC'), keys = [], had = new Set();
+    for (const name of [AIKEY, AIKEY2]) {
+      const who = cookies[name] && await unseal(env, 'ai', cookies[name]); if (!who || !Object.hasOwn(AIS, who.v)) continue;
+      const id = await keyOwner(env, who); if (had.has(id)) continue; had.add(id);
+      keys.push({ v: who.v, reset: nextDay(zoneOf(who.v), now), models: await read(id, zoneOf(who.v)) });
+    }
+    return { cf: { n: cf.reduce((s, r) => s + r.n, 0), x: Math.round(cf.reduce((s, r) => s + r.x, 0)), top: 10000, hit: Math.max(0, ...cf.map(r => r.hit)), reset: nextDay('UTC', now) }, keys };
+  } catch (e) { console.error('suivi ia', String((e && e.message) || e).slice(0, 120)); throw new Fail(503, 'Le suivi ne répond pas. Réessaie dans un instant.', 'mem'); }
+}
+async function aiCall(who, path, body, ms, env) {
   const headers = { 'Content-Type': 'application/json' };
   if (who.v === 'anthropic' && !body) { headers['x-api-key'] = who.k; headers['anthropic-version'] = '2023-06-01'; } else headers.Authorization = 'Bearer ' + who.k;
   let r, t, j;
   try { r = await fetch(AIS[who.v] + path, { method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(ms || 75000) }); t = await r.text(); }
   catch { throw new Fail(504, 'L’IA ne répond pas. Réessaie dans un instant.'); }
   try { j = JSON.parse(t); } catch {}
+  if (body && env) await noteCall(env, who, body.model, r, j);
   if (r.ok && j) return j;
   const e = (Array.isArray(j) ? j[0] : j) || {}, m = (e.error && (e.error.message || e.error)) || e.message || e.detail || '', why = (typeof m === 'string' ? m : JSON.stringify(m)).split(who.k).join('•••').replace(/\s+/g, ' ').slice(0, 220);
   if (r.status === 401 || ((r.status === 400 || r.status === 403) && /api.?key|credential/i.test(why))) throw new Fail(403, 'Clé refusée par ce service. Vérifie qu’elle est complète et active.', 'ai-key');
@@ -657,7 +708,7 @@ async function aiCall(who, path, body, ms) {
   if (r.status >= 500) throw new Fail(502, 'Le service d’IA est surchargé (erreur ' + r.status + '). Réessaie dans un instant.', 'ai');
   throw new Fail(502, 'L’IA a refusé la demande (erreur ' + r.status + (why ? ' : ' + why : '') + ').', 'ai');
 }
-async function aiConnect(who) {
+async function aiConnect(who, env) {
   const j = await aiCall(who, '/models' + (who.v === 'anthropic' ? '?limit=100' : '')), all = Array.isArray(j) ? j : j.data || [];
   const ids = [...new Set(all.filter(m => m && m.id && !(m.capabilities && (m.capabilities.completion_chat === false || m.capabilities.function_calling === false)) && !(m.supported_parameters && !m.supported_parameters.includes('tools'))).map(m => String(m.id).replace(/^models\//, '')))].filter(m => !NOCHAT.test(m)).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
   const first = [...new Set([...BEST[who.v].flatMap(x => ids.filter(m => x.test(m))), ...ids])];
@@ -667,7 +718,7 @@ async function aiConnect(who) {
   const pack = model => ({ model, models: [...new Set([model, ...first])].slice(0, 80) }); let last, weak = '';
   for (const model of first.slice(0, 4)) {
     try {
-      const r = await aiCall(who, '/chat/completions', { model, messages: [{ role: 'user', content: 'Appelle l’outil ping avec mot = pong. Ne réponds pas en texte.' }], tools, ...(who.v === 'anthropic' ? { max_tokens: 300 } : {}) }, 25000);
+      const r = await aiCall(who, '/chat/completions', { model, messages: [{ role: 'user', content: 'Appelle l’outil ping avec mot = pong. Ne réponds pas en texte.' }], tools, ...(who.v === 'anthropic' ? { max_tokens: 300 } : {}) }, 25000, env);
       const m = r.choices && r.choices[0] && r.choices[0].message; if (m && m.tool_calls && m.tool_calls.length) return pack(model);
       weak = weak || model;
     } catch (e) { last = e; if (e.code === 'ai-key') throw e; }
@@ -685,13 +736,13 @@ async function assistant(request, env, name, body, headers) {
     if (!success) throw new Fail(429, 'Trop d’essais. Attends une minute.', 'blocked');
     const who = { v: String(body.v), k: String(body.k || '').trim() };
     if (!Object.hasOwn(AIS, who.v) || !/^[\x21-\x7e]{8,500}$/.test(who.k)) throw new Fail(400, 'Cette clé n’a pas un format valide.');
-    const out = await aiConnect(who); headers.append('Set-Cookie', cookie(slot, await seal(env, 'ai', { ...who, t: Date.now() }), MONTH)); return out;
+    const out = await aiConnect(who, env); headers.append('Set-Cookie', cookie(slot, await seal(env, 'ai', { ...who, t: Date.now() }), MONTH)); return out;
   }
   const c = readCookies(request)[AIKEY], who = c && await unseal(env, 'ai', c);
   if (!who || !Object.hasOwn(AIS, who.v)) throw new Fail(403, 'Ta clé n’est plus sur cet appareil. Ajoute-la de nouveau.', 'ai-key');
   if (!/^[\w.:\/@~-]{2,120}$/.test(body.model || '') || !goodTalk(body.messages) || !goodTools(body.tools)) throw new Fail(400, 'Demande invalide.');
   await quota(env, 'ai|' + c.slice(-40));
-  const j = await aiCall(who, '/chat/completions', { model: body.model, messages: body.messages, ...(Array.isArray(body.tools) && body.tools.length ? { tools: body.tools } : {}), ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) });
+  const j = await aiCall(who, '/chat/completions', { model: body.model, messages: body.messages, ...(Array.isArray(body.tools) && body.tools.length ? { tools: body.tools } : {}), ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) }, 0, env);
   const m = j.choices && j.choices[0] && j.choices[0].message;
   if (!m) throw new Fail(502, 'L’IA a renvoyé une réponse vide. Réessaie.', 'ai');
   if (Date.now() - (who.t || 0) > WEEK) headers.append('Set-Cookie', cookie(AIKEY, await seal(env, 'ai', { v: who.v, k: who.k, t: Date.now() }), MONTH));
@@ -699,7 +750,7 @@ async function assistant(request, env, name, body, headers) {
 }
 
 // ---------- Mémoire de l'IA : base D1. Chaque souvenir est chiffré avec SEAL avant d'être écrit ----------
-const MEMS = ['mem', 'mem-put', 'mem-claim', 'mem-done', 'mem-state', 'mem-clear', 'mem-ai', 'mem-vec'];
+const MEMS = ['mem', 'mem-put', 'mem-claim', 'mem-done', 'mem-state', 'mem-clear', 'mem-ai', 'mem-vec', 'mem-use'];
 // Le propriétaire est une empreinte : l'identifiant Lyon 1 n'est pas écrit dans la base.
 async function ownerOf(env, u) {
   const k = await crypto.subtle.importKey('raw', unb64(env.SEAL), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -709,6 +760,7 @@ const memKeys = v => { if (!Array.isArray(v) || !v.length || v.length > 60 || !v
 async function memory(env, u, name, body, cookies) {
   if (name === 'mem-ai') return analyst(env, body, cookies);
   if (name === 'mem-vec') return vectors(env, body);
+  if (name === 'mem-use') return usage(env, cookies);
   if (!env.MEM) throw new Fail(503, 'La mémoire n’est pas installée.', 'mem');
   const db = env.MEM, me = await ownerOf(env, u), now = Date.now(), q = (sql, ...v) => db.prepare(sql).bind(...v);
   try {
@@ -771,10 +823,10 @@ async function analyst(env, body, cookies) {
   let j;
   if (body.model && who && Object.hasOwn(AIS, who.v)) {
     if (!/^[\w.:\/@~-]{2,120}$/.test(body.model)) throw new Fail(400, 'Demande invalide.');
-    j = await aiCall(who, '/chat/completions', { model: body.model, messages, ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) });
+    j = await aiCall(who, '/chat/completions', { model: body.model, messages, ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) }, 0, env);
   } else {
     if (!env.AI) throw new Fail(503, 'L’analyse n’est pas installée.', 'ai');
-    try { j = await env.AI.run(body.fast ? '@cf/openai/gpt-oss-20b' : '@cf/openai/gpt-oss-120b', { messages, max_tokens: 6000, reasoning_effort: body.fast ? 'low' : 'medium' }); } catch (e) { throw cfFail(e); }
+    try { j = await cfRun(env, body.fast ? '@cf/openai/gpt-oss-20b' : '@cf/openai/gpt-oss-120b', { messages, max_tokens: 6000, reasoning_effort: body.fast ? 'low' : 'medium' }); } catch (e) { throw cfFail(e); }
   }
   const m = j.choices && j.choices[0] && j.choices[0].message, c = m ? m.content : j.response;
   const text = Array.isArray(c) ? c.map(x => (x && x.text) || '').join('') : String(c || '');
@@ -786,7 +838,7 @@ async function vectors(env, body) {
   const texts = body.texts;
   if (!Array.isArray(texts) || !texts.length || texts.length > 20 || !texts.every(t => typeof t === 'string' && t.length <= 1000)) throw new Fail(400, 'Demande invalide.');
   if (!env.AI) throw new Fail(503, 'L’analyse n’est pas installée.', 'ai');
-  let j; try { j = await env.AI.run('@cf/baai/bge-m3', { text: texts }); } catch (e) { throw cfFail(e); }
+  let j; try { j = await cfRun(env, '@cf/baai/bge-m3', { text: texts }); } catch (e) { throw cfFail(e); }
   return { v: j.data.map(d => { let top = 1e-9; for (const x of d) top = Math.max(top, Math.abs(x)); return b64(new Uint8Array(Int8Array.from(d, x => Math.round(x / top * 127)).buffer)); }) };
 }
 
