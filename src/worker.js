@@ -15,7 +15,7 @@ const FILES = {
 };
 const SAFE = {
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache'
+  'Strict-Transport-Security': 'max-age=31536000', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache'
 };
 const CAS = 'https://cas.univ-lyon1.fr/cas/login';
 const TOMUSS = 'https://tomuss.univ-lyon1.fr';
@@ -38,11 +38,18 @@ async function seal(env, kind, data) {
   const c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(kind) }, await aes(env), enc.encode(JSON.stringify(data))));
   return b64(iv) + '.' + b64(c);
 }
+// SEAL_OLD, facultatif : ancienne clé encore acceptée en lecture pendant un changement de clé.
 async function unseal(env, kind, text) {
-  try {
-    const [iv, c] = text.split('.').map(unb64);
-    return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(kind) }, await aes(env), c)));
-  } catch { return null; }
+  for (const k of [env.SEAL, env.SEAL_OLD]) {
+    if (!k) continue;
+    try {
+      const [iv, c] = text.split('.').map(unb64);
+      const d = JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(kind) }, await aes({ SEAL: k }), c)));
+      if (k !== env.SEAL && d && typeof d === 'object') d.t = 0;
+      return d;
+    } catch {}
+  }
+  return null;
 }
 const ID = '__Host-md-id', JAR = '__Host-md-jar';
 const cookie = (name, value, age) => name + '=' + value + '; Path=/; Max-Age=' + age + '; HttpOnly; Secure; SameSite=Strict';
@@ -51,15 +58,44 @@ function readCookies(request) {
   for (const c of (request.headers.get('Cookie') || '').split(/; */)) { const i = c.indexOf('='); if (i > 0) out[c.slice(0, i)] = c.slice(i + 1); }
   return out;
 }
-async function setSession(env, s, headers) {
-  headers.append('Set-Cookie', cookie(ID, await seal(env, 'id', { u: s.u, p: s.p }), 34560000));
-  const now = JSON.stringify(s.jar);
-  if (now === s.before) return;
-  let v = await seal(env, 'jar', s.jar);
-  if (v.length > 3800) v = await seal(env, 'jar', { 'cas.univ-lyon1.fr': s.jar['cas.univ-lyon1.fr'] || {} });
-  if (v.length <= 3800) headers.append('Set-Cookie', cookie(JAR, v, 86400));
+const MONTH = 2592000, WEEK = 6048e5;
+// Un cookie par service : une page lourde n'en efface plus une autre, et chaque réponse n'écrit que ce qu'elle a changé.
+const JARS = { c: ['cas.univ-lyon1.fr'], t: ['tomuss.univ-lyon1.fr'], m: ['moodle.univ-lyon1.fr', '#moodle'], s: ['mascol.univ-lyon1.fr'], o: [] };
+const splitJar = jar => { const o = {}; for (const [h, v] of Object.entries(jar)) { const k = Object.keys(JARS).find(x => JARS[x].includes(h)) || 'o'; (o[k] = o[k] || {})[h] = v; } return o; };
+async function openSession(request, env) {
+  const c = readCookies(request), id = c[ID] && await unseal(env, 'id', c[ID]);
+  if (!id || !id.u) return null;
+  const g = id.g || '', jar = {};
+  for (const k of Object.keys(JARS)) { const d = c[JAR + '-' + k] && await unseal(env, 'jar-' + k, c[JAR + '-' + k]); if (d && d.g === g) Object.assign(jar, d.d); }
+  const before = JSON.stringify(splitJar(jar)), old = c[JAR] && !g && await unseal(env, 'jar', c[JAR]);
+  if (old) for (const h of Object.keys(old)) if (h !== 't' && !jar[h]) jar[h] = old[h];
+  return { u: id.u, p: id.p, g, t: id.t || 0, jar, before, legacy: !!c[JAR] };
 }
-function clearSession(headers) { headers.append('Set-Cookie', cookie(ID, '', 0)); headers.append('Set-Cookie', cookie(JAR, '', 0)); }
+async function setSession(env, s, headers) {
+  // Le cookie d'identifiants n'est réécrit qu'une fois par semaine : une réponse en retard ne peut plus le remettre.
+  if (Date.now() - (s.t || 0) > WEEK) headers.append('Set-Cookie', cookie(ID, await seal(env, 'id', { u: s.u, p: s.p, g: s.g, t: Date.now() }), MONTH));
+  const now = splitJar(s.jar), was = JSON.parse(s.before || '{}');
+  for (const k of Object.keys(JARS)) {
+    if (JSON.stringify(now[k] || {}) === JSON.stringify(was[k] || {})) continue;
+    const v = await seal(env, 'jar-' + k, { g: s.g, d: now[k] || {} });
+    if (v.length > 3900) console.warn('cookie trop long', k, v.length);
+    headers.append('Set-Cookie', v.length > 3900 ? cookie(JAR + '-' + k, '', 0) : cookie(JAR + '-' + k, v, 86400));
+  }
+  if (s.legacy) headers.append('Set-Cookie', cookie(JAR, '', 0));
+}
+function clearSession(headers, all) { for (const n of [ID, JAR, ...Object.keys(JARS).map(k => JAR + '-' + k), ...(all ? [AIKEY, AIKEY2] : [])]) headers.append('Set-Cookie', cookie(n, '', 0)); }
+// Lit un texte en vérifiant la taille au fur et à mesure, même si le serveur ne l'annonce pas.
+async function readText(from, max, why) {
+  const big = () => new Fail(413, why || 'Réponse trop volumineuse.');
+  if (Number(from.headers.get('Content-Length')) > max) throw big();
+  if (!from.body) return '';
+  const r = from.body.getReader(), td = new TextDecoder(); let out = '', n = 0;
+  for (;;) {
+    const { done, value } = await r.read(); if (done) return out + td.decode();
+    n += value.length; if (n > max) { r.cancel().catch(() => {}); throw big(); }
+    out += td.decode(value, { stream: true });
+  }
+}
 
 // ---------- Navigation sur les sites de Lyon 1 ----------
 function keep(jar, host, res) {
@@ -86,9 +122,18 @@ async function browse(s, start, init) {
     catch { throw new Fail(504, url.hostname + ' ne répond pas.'); }
     keep(s.jar, url.hostname, res);
     const to = res.headers.get('Location');
-    if (res.status >= 300 && res.status < 400 && to) { url = new URL(to, url); opt = {}; continue; }
-    const text = /html|json/.test(res.headers.get('Content-Type') || 'html') ? await res.text() : '';
-    return { url, status: res.status, res, text };
+    if (res.status >= 300 && res.status < 400 && to) {
+      const next = new URL(to, url); if (res.body) res.body.cancel().catch(() => {});
+      // 307 et 308 gardent la méthode et le contenu, mais jamais vers un autre serveur (le mot de passe peut être dedans).
+      if (res.status !== 307 && res.status !== 308) opt = {};
+      else if (opt.body && next.hostname !== url.hostname) throw new Fail(502, 'Redirection refusée par sécurité.');
+      url = next; continue;
+    }
+    // Un document reste un flux intact, même si c'est un .html, un .json ou un .ipynb.
+    const file = !/html|json/.test(res.headers.get('Content-Type') || 'html') || /^\s*attachment/i.test(res.headers.get('Content-Disposition') || '') || (res.status === 200 && url.pathname.startsWith('/pluginfile.php/'));
+    let text = '';
+    if (!file) { try { text = await readText(res, 8e6); } catch (e) { if (e instanceof Fail) throw e; throw new Fail(504, url.hostname + ' ne répond pas.'); } }
+    return { url, status: res.status, res, text, file };
   }
   throw new Fail(502, 'Trop de redirections.');
 }
@@ -119,13 +164,14 @@ async function open(s, url) {
 
 // ---------- Services ----------
 async function grades(s, body) {
-  const d = new Date(), y = d.getUTCFullYear(), m = d.getUTCMonth() + 1;
+  const [y, m] = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Paris' }).split('-').map(Number);
   let sem = m >= 9 ? y + '/Automne' : m === 1 ? (y - 1) + '/Automne' : y + '/Printemps';
   if (body.sem) { if (!/^\d{4}\/[A-Za-zÀ-ÿ]{3,20}$/.test(body.sem)) throw new Fail(400, 'Semestre inconnu.'); sem = body.sem; }
   const r = await open(s, TOMUSS + '/S/' + sem);
   const m2 = /display_update\((\[.*?),\s*"Top"/.exec(r.text);
   if (m2) return { sem, raw: m2[1] };
-  if (r.text.length < 3000) { const t = /id=["']?t["']?[^>]*>\s*([\d.]+)/.exec(r.text); return { sem, wait: Math.min(60, Math.ceil(t ? +t[1] : 15) + 2) }; }
+  const t = /id=["']?t["']?[^>]*>\s*([\d.]+)/.exec(r.text);
+  if (t || (r.text.length < 6000 && /patient|attend|trop (?:de|souvent|vite)|secondes?\b/i.test(r.text))) return { sem, wait: Math.min(60, Math.ceil(t ? +t[1] : 15) + 2) };
   throw new Fail(502, 'Tomuss a répondu, mais sa page n’a pas le format attendu.', 'format');
 }
 const inMoodle = r => r.url.hostname === 'moodle.univ-lyon1.fr' && r.text.includes('login/logout.php');
@@ -138,6 +184,7 @@ async function moodlePage(s) {
   if (!inMoodle(r)) throw new Fail(502, 'Moodle n’a pas accepté la connexion.');
   const k = /"sesskey":"(\w+)"/.exec(r.text);
   if (!k) throw new Fail(502, 'La page Moodle n’a pas le format attendu.', 'format');
+  s.jar['#moodle'] = { k: k[1] };
   return k[1];
 }
 async function ajax(s, key, calls) {
@@ -147,26 +194,38 @@ async function ajax(s, key, calls) {
   });
   let j; try { j = JSON.parse(r.text); } catch { throw new Fail(502, 'Réponse Moodle illisible.', 'format'); }
   if (!Array.isArray(j)) throw new Fail(502, 'Moodle a refusé la demande.');
+  if (j.some(x => x && x.error && /login|sesskey/i.test((x.exception && x.exception.errorcode) || ''))) throw new Fail(502, 'La session Moodle a expiré.');
   return calls.map((_, i) => j[i] && !j[i].error ? j[i].data : null);
 }
+// Réutilise la clé de session Moodle connue ; la page n'est relue que si Moodle la refuse.
+async function moodleAsk(s, calls) {
+  const k = (s.jar['#moodle'] || {}).k;
+  if (k) { try { return await ajax(s, k, calls); } catch (e) { if (!(e instanceof Fail) || e.status === 504) throw e; } }
+  return ajax(s, await moodlePage(s), calls);
+}
 async function moodle(s) {
-  const key = await moodlePage(s);
-  const [c, e] = await ajax(s, key, [
-    ['core_course_get_enrolled_courses_by_timeline_classification', { offset: 0, limit: 0, classification: 'all', sort: 'fullname' }],
-    ['core_calendar_get_action_events_by_timesort', { limitnum: 30, timesortfrom: Math.floor(Date.now() / 1000) - 86400 }]
-  ]);
-  if (!c) throw new Fail(502, 'Moodle ne donne pas la liste des cours.');
+  const from = Math.floor(Date.now() / 1000) - 30 * 86400, STEP = 50;
+  const due = after => ['core_calendar_get_action_events_by_timesort', { limitnum: STEP, timesortfrom: from, ...(after ? { aftereventid: after } : {}) }];
+  const [c, e] = await moodleAsk(s, [['core_course_get_enrolled_courses_by_timeline_classification', { offset: 0, limit: 0, classification: 'all', sort: 'fullname' }], due(0)]);
+  if (!c || !Array.isArray(c.courses)) throw new Fail(502, 'Moodle ne donne pas la liste des cours.');
+  const all = [...((e && e.events) || [])]; let full = !!e, last = all.length;
+  for (let i = 0; i < 4 && last === STEP; i++) {
+    const [n] = await moodleAsk(s, [due(all[all.length - 1].id)]); if (!n) { full = false; break; }
+    last = n.events.length; all.push(...n.events);
+  }
   return {
+    due: full && last < STEP,
     courses: c.courses.map(x => ({ id: x.id, name: x.fullname, cat: x.coursecategory || '', progress: x.hasprogress ? x.progress : null, fav: !!x.isfavourite, end: x.enddate || 0 })),
-    events: ((e && e.events) || []).map(x => ({ name: x.activityname || x.name, course: x.course ? x.course.fullname : '', at: x.timesort * 1000, url: x.url }))
+    events: [...new Map(all.map(x => [x.id, x])).values()].map(x => ({ name: x.activityname || x.name, course: x.course ? x.course.fullname : '', at: x.timesort * 1000, url: x.url }))
   };
 }
 const number = v => { const n = Number(v); if (!Number.isInteger(n) || n < 1) throw new Fail(400, 'Demande invalide.'); return n; };
 async function course(s, body) {
   const id = number(body.id);
-  const [state] = await ajax(s, await moodlePage(s), [['core_courseformat_get_state', { courseid: id }]]);
+  const [state] = await moodleAsk(s, [['core_courseformat_get_state', { courseid: id }]]);
   if (!state) throw new Fail(502, 'Ce cours ne peut pas être affiché ici.');
-  const d = JSON.parse(state), by = {};
+  let d; try { d = typeof state === 'string' ? JSON.parse(state) : state; } catch { throw new Fail(502, 'Le sommaire de ce cours est illisible.', 'format'); }
+  const by = {};
   for (const c of d.cm || []) by[c.id] = { id: +c.id, name: c.name, url: c.url || '', kind: (/\/mod\/(\w+)\//.exec(c.url || '') || [])[1] || c.module || '' };
   return { sections: (d.section || []).map(x => ({ title: x.title || '', items: (x.cmlist || []).map(i => by[i]).filter(Boolean) })) };
 }
@@ -177,7 +236,7 @@ async function moodleGet(s, url) {
   return r;
 }
 // Pages d'activité consultables. Aucune action (dépôt, tentative, réponse) n'est possible par ici.
-const ACTIVITY = /^\/mod\/(?:(?:assign|attendance|book|choice|choicegroup|data|feedback|folder|forum|glossary|page|questionnaire|quiz|scheduler|url|wiki|workshop)\/view\.php\?id=\d+(?:&chapterid=\d+)?|forum\/discuss\.php\?d=\d+)$/;
+const ACTIVITY = /^\/mod\/(?:(?:assign|attendance|book|checklist|choice|choicegroup|data|feedback|folder|forum|glossary|h5pactivity|hvp|journal|lesson|organizer|page|questionnaire|quiz|scheduler|survey|url|wiki|workshop)\/view\.php\?id=\d+(?:&chapterid=\d+)?|forum\/discuss\.php\?d=\d+)$/;
 async function activity(s, body) {
   const path = String(body.path || '');
   if (!ACTIVITY.test(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Moodle.');
@@ -193,7 +252,7 @@ function fileName(r) {
   return /\.\w{1,5}$/.test(n) || !/pdf/i.test(type) ? n : n + '.pdf';
 }
 function sendFile(r) {
-  if (r.status !== 200 || r.text) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
+  if (r.status !== 200 || !r.file) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
   return new Response(r.res.body, { headers: { 'Content-Type': 'application/octet-stream', 'X-Type': (r.res.headers.get('Content-Type') || '').split(';')[0], 'X-Name': encodeURIComponent(fileName(r)) } });
 }
 async function moodleDoc(s, body) {
@@ -204,23 +263,35 @@ async function moodleDoc(s, body) {
 async function moodleFile(s, body) {
   const url = MOODLE + '/mod/resource/view.php?redirect=1&id=' + number(body.id);
   let r = await browse(s, url);
-  if (r.url.pathname.startsWith('/login') || r.url.pathname.startsWith('/enrol')) { await moodlePage(s); r = await browse(s, url); }
+  if (r.url.hostname === 'cas.univ-lyon1.fr' || r.url.pathname.startsWith('/login') || r.url.pathname.startsWith('/enrol')) { await moodlePage(s); r = await browse(s, url); }
   if (r.text) {
-    const link = /https:\/\/moodle\.univ-lyon1\.fr\/pluginfile\.php\/[^"'<>\s]+/.exec(r.text);
+    const link = /(?:https:\/\/moodle\.univ-lyon1\.fr)?\/pluginfile\.php\/[^"'<>\s]+/.exec(r.text);
     if (!link) throw new Fail(502, 'Ce document ne peut pas être ouvert ici.');
-    r = await browse(s, link[0].replace(/&amp;/g, '&'));
+    r = await browse(s, new URL(link[0].replace(/&amp;/g, '&'), MOODLE).href);
   }
   return sendFile(r);
 }
+// Mots d'action entiers dans l'adresse : « /validations » se consulte, « /valider » est refusé.
+const DOES = /^(logout|deconnexion|deconnecter|supprimer|suppression|delete|remove|valider|validate|annuler|cancel|confirmer|confirm|submit|soumettre|save|enregistrer|modifier|edit|update|ajouter|add|create|creer|payer|inscrire|desinscrire|envoyer|send)$/;
+const acts = p => p.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/).some(w => DOES.test(w));
+// Retire des blocs même imbriqués les uns dans les autres.
+function cutOut(html, names) {
+  let rest = '', taken = '', depth = 0, at = 0, from = 0;
+  for (const m of html.matchAll(new RegExp('<(/?)(?:' + names + ')\\b[^>]*>', 'gi'))) {
+    if (!m[1]) { if (depth++ === 0) { rest += html.slice(at, m.index); from = m.index; } }
+    else if (depth && --depth === 0) { at = m.index + m[0].length; taken += html.slice(from, at); }
+  }
+  return { rest: rest + html.slice(depth ? from : at), taken };
+}
 async function mascol(s, body) {
   const path = String(body.path || '/etu');
-  if (!/^\/[\w\/.~%-]*(\?[\w=&%.+~:;,\/-]*)?$/.test(path) || path.startsWith('//') || path.includes('..') || /logout|deconn|suppr|delete|remove|valid|annul|confirm|submit|save/i.test(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Mascol.');
+  if (!/^\/[\w\/.~%-]*(\?[\w=&%.+~:;,\/-]*)?$/.test(path) || path.startsWith('//') || path.includes('..') || acts(path)) throw new Fail(400, 'Cette page s’ouvre seulement sur le site Mascol.');
   const r = await open(s, MASCOL + path);
   if (r.url.origin !== MASCOL) throw new Fail(502, 'Cette page s’ouvre seulement sur le site Mascol.');
-  if (!r.text && !/html|json/.test(r.res.headers.get('Content-Type') || 'html')) return sendFile(r);
+  if (r.file) return sendFile(r);
   const page = r.text.replace(/<(script|style|svg|noscript)\b[\s\S]*?<\/\1>/gi, ''), main = /<main[\s\S]*<\/main>/i.exec(page), all = main || /<body[\s\S]*<\/body>/i.exec(page);
-  const html = (all ? all[0] : page).replace(/<(nav|aside)\b[\s\S]*?<\/\1>/gi, '').replace(main ? /$^/ : /<footer\b[\s\S]*?<\/footer>/gi, '');
-  return { path: r.url.pathname + r.url.search, html: html.slice(0, 400000), menu: (page.match(/<(nav|aside)\b[\s\S]*?<\/\1>/gi) || []).join('').slice(0, 100000) };
+  const html = cutOut(all ? all[0] : page, 'nav|aside').rest.replace(main ? /$^/ : /<footer\b[\s\S]*?<\/footer>/gi, '');
+  return { path: r.url.pathname + r.url.search, html: html.slice(0, 400000), menu: cutOut(page, 'nav|aside').taken.slice(0, 100000) };
 }
 
 // ---------- Mails : IMAP en lecture seule (EXAMINE et BODY.PEEK ne modifient rien) ----------
@@ -257,6 +328,14 @@ class Imap {
       out.push(l.slice(0, m.index), lat(await this.take(+m[1])));
     }
   }
+  async login(u, p) {
+    const caps = (await this.cmd('CAPABILITY')).map(x => x.join(' ')).join(' '), n = v => enc.encode(v).length;
+    if (/LITERAL\+/i.test(caps)) return this.cmd('LOGIN {' + n(u) + '+}\r\n' + u + ' {' + n(p) + '+}\r\n' + p);
+    const tag = 'a' + ++this.n + ' ', put = v => this.w.write(enc.encode(v)), no = l => { const e = new Fail(502, 'connexion refusée'); e.no = true; return e; };
+    const ready = async () => { const l = await this.line(); if (!l.startsWith('+')) throw no(l); };
+    await put(tag + 'LOGIN {' + n(u) + '}\r\n'); await ready(); await put(u + ' {' + n(p) + '}\r\n'); await ready(); await put(p + '\r\n');
+    for (;;) { const r = await this.reply(); if (r[0].startsWith(tag)) { if (!r[0].startsWith(tag + 'OK')) throw no(r[0]); return; } }
+  }
   send(c) { this.n++; return this.w.write(enc.encode('a' + this.n + ' ' + c + '\r\n')); }
   async cmd(c, soft) {
     await this.send(c); const all = [], tag = 'a' + this.n + ' ';
@@ -276,7 +355,7 @@ function tree(parts) {
       if (c === ' ') i++;
       else if (c === '(') { const a = []; put(a); stack.push(a); i++; }
       else if (c === ')') { if (stack.length > 1) stack.pop(); i++; }
-      else if (c === '"') { let v = ''; i++; while (i < p.length && p[i] !== '"') { if (p[i] === '\\') i++; v += p[i++]; } i++; put(v); }
+      else if (c === '"') { let v = ''; i++; while (i < p.length && p[i] !== '"') { if (p[i] === '\\' && i + 1 < p.length) i++; v += p[i++]; } i++; put(v); }
       else { let j = i; while (j < p.length && !' ()"'.includes(p[j])) j++; const v = p.slice(i, j); put(v === 'NIL' ? null : v); i = j; }
     }
   });
@@ -284,16 +363,16 @@ function tree(parts) {
 }
 const fields = r => { const l = tree(r)[3] || [], o = {}; for (let i = 0; i + 1 < l.length; i += 2) o[String(l[i]).toUpperCase()] = l[i + 1]; return o; };
 async function mailbox(s, work) {
-  const begin = Date.now(), lit = v => '{' + enc.encode(v).length + '+}\r\n' + v;
+  const begin = Date.now();
   let last;
   for (const host of MAILHOSTS) {
     let im, step = 'connexion';
     try {
       im = new Imap(host); await im.line();
       step = 'identification'; im.ms = 20000;
-      try { await im.cmd('LOGIN ' + lit(s.u) + ' ' + lit(s.p)); }
+      try { await im.login(s.u, s.p); }
       catch (e) { if (e.no) throw new Fail(403, 'Le serveur de mails refuse ton identifiant ou ton mot de passe.', 'mail'); throw e; }
-      step = 'lecture';
+      step = 'lecture'; im.ms = 12000;
       return await work(im);
     } catch (e) {
       if (im) im.end();
@@ -336,10 +415,20 @@ const mails = (s, from) => mailbox(s, async im => {
 });
 function parts(node, path, out) {
   if (Array.isArray(node[0])) { node.filter(Array.isArray).every((c, i) => { if (!(Array.isArray(c[0]) || (typeof c[0] === 'string' && typeof c[1] === 'string' && c.length >= 7))) return false; parts(c, path ? path + '.' + (i + 1) : String(i + 1), out); return true; }); return out; }
-  const pairs = a => { const o = {}; for (let i = 0; Array.isArray(a) && i + 1 < a.length; i += 2) o[String(a[i]).toLowerCase().replace(/\*.*$/, '')] = a[i + 1]; return o; };
+  // Noms de fichiers découpés en plusieurs morceaux (RFC 2231).
+  const pairs = a => {
+    const o = {}, seg = {};
+    for (let i = 0; Array.isArray(a) && i + 1 < a.length; i += 2) { const k = String(a[i]).toLowerCase(), v = String(a[i + 1] === null ? '' : a[i + 1]), m = /^([^*]+)\*(\d+)?(\*)?$/.exec(k); if (m) (seg[m[1]] = seg[m[1]] || []).push([+(m[2] || 0), v, m[2] === undefined || !!m[3]]); else o[k] = v; }
+    for (const k of Object.keys(seg)) {
+      let cs = 'utf-8', b = '';
+      seg[k].sort((x, y) => x[0] - y[0]).forEach(([, v, pct], i) => { const q = !i && pct && /^([^']*)'[^']*'([\s\S]*)$/.exec(v); if (q) { cs = q[1] || cs; v = q[2]; } b += pct ? v.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))) : v; });
+      try { o[k] = lat(enc.encode(new TextDecoder(cs).decode(Uint8Array.from(b, x => x.charCodeAt(0) & 255)))); } catch { o[k] = b; }
+    }
+    return o;
+  };
   const disp = node.slice(7).find(x => Array.isArray(x) && /^(attachment|inline)$/i.test(x[0]));
   const p = pairs(node[2]), d = disp ? pairs(disp[1]) : {};
-  out.push({ part: path || '1', type: (node[0] + '/' + node[1]).toLowerCase(), charset: p.charset || 'utf-8', enc: String(node[5] || '7bit').toLowerCase(), size: +node[6] || 0, name: d.filename || p.name || '', attached: !!disp && /^attachment$/i.test(disp[0]) });
+  out.push({ part: path || '1', type: (node[0] + '/' + node[1]).toLowerCase(), charset: p.charset || 'utf-8', enc: String(node[5] || '7bit').toLowerCase(), size: +node[6] || 0, name: d.filename || p.name || (/^message$/i.test(node[0]) ? 'Message joint.eml' : ''), attached: !!disp && /^attachment$/i.test(disp[0]) });
   return out;
 }
 const mail = (s, body) => mailbox(s, async im => {
@@ -420,7 +509,7 @@ async function ntlm(challenge, u, p) {
 const EWSHOST = 'mail.univ-lyon1.fr';
 class Ews {
   constructor(s) {
-    this.u = s.u; this.p = s.p; this.b = new Uint8Array(0); this.ms = 12000;
+    this.u = s.u; this.p = s.p; this.b = new Uint8Array(0); this.ms = 12000; this.max = 12e6;
     this.s = connect({ hostname: EWSHOST, port: 443 }, { secureTransport: 'on', allowHalfOpen: false });
     this.s.closed.catch(() => {}); this.r = this.s.readable.getReader(); this.w = this.s.writable.getWriter();
   }
@@ -431,16 +520,24 @@ class Ews {
     if (done) throw new Fail(504, 'connexion coupée'); return value;
   }
   async line() { let i; while ((i = this.b.indexOf(10)) < 0) this.b = join(this.b, await this.chunk()); const l = lat(this.b.subarray(0, i)).replace(/\r$/, ''); this.b = this.b.subarray(i + 1); return l; }
-  async take(n, out) { while (n > 0) { if (!this.b.length) this.b = await this.chunk(); const x = this.b.subarray(0, n); this.b = this.b.subarray(x.length); n -= x.length; if (out) out.push(x); } }
+  async take(n, out) { while (n > 0) { if (!this.b.length) this.b = await this.chunk(); const x = this.b.subarray(0, n); this.b = this.b.subarray(x.length); n -= x.length; if (out) this.push(out, x); } }
+  push(out, x) { this.got += x.length; if (this.got > this.max) throw new Fail(413, 'contenu trop lourd pour l’appli'); out.push(x); }
   async post(auth, xml) {
     const body = enc.encode(xml);
     await this.w.write(join(enc.encode('POST /EWS/Exchange.asmx HTTP/1.1\r\nHost: ' + EWSHOST + '\r\nUser-Agent: MaDoua/2.0\r\nAccept: text/xml\r\nContent-Type: text/xml; charset=utf-8\r\nConnection: Keep-Alive\r\n' + (auth ? 'Authorization: NTLM ' + auth + '\r\n' : '') + 'Content-Length: ' + body.length + '\r\n\r\n'), body));
-    let status, h;
+    let status, h; this.got = 0;
     do { status = +(/^HTTP\/1\.\d (\d+)/.exec(await this.line()) || [])[1]; h = []; for (let l; (l = await this.line());) h.push(l); } while (status === 100);
     const get = n => (h.find(l => l.toLowerCase().startsWith(n + ':')) || '').slice(n.length + 1).trim(), out = [];
-    if (/chunked/i.test(get('transfer-encoding'))) { for (let n; (n = parseInt(await this.line(), 16));) { await this.take(n, out); await this.line(); } while (await this.line()); }
-    else await this.take(+get('content-length') || 0, out);
-    const td = new TextDecoder(); let text = ''; for (const x of out) text += td.decode(x, { stream: true });
+    if (/chunked/i.test(get('transfer-encoding'))) {
+      for (;;) { const l = await this.line(), n = /^\s*[0-9a-f]+/i.test(l) ? parseInt(l, 16) : NaN; if (Number.isNaN(n)) throw new Fail(502, 'réponse mal découpée'); if (!n) break; await this.take(n, out); await this.line(); }
+      while (await this.line());
+    } else if (get('content-length')) await this.take(+get('content-length') || 0, out);
+    else if (status !== 204 && status !== 304) {
+      // Ni taille ni découpage : la réponse va jusqu'à la fermeture de la connexion.
+      if (this.b.length) this.push(out, this.b); this.b = new Uint8Array(0); this.in = false;
+      for (;;) { let x; try { x = await this.chunk(); } catch (e) { if (e.message === 'connexion coupée') break; throw e; } this.push(out, x); }
+    }
+    const td = new TextDecoder(); let text = ''; for (const x of out) text += td.decode(x, { stream: true }); text += td.decode();
     return { status, text, ntlm: (h.map(l => /^www-authenticate:\s*NTLM\s+(\S+)/i.exec(l)).find(Boolean) || [])[1] };
   }
   async call(xml) {
@@ -459,7 +556,7 @@ class Ews {
   }
 }
 const unxml = s => s.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, e) => { if (e[0] !== '#') return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[e.toLowerCase()]; const n = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : +e.slice(1); return n <= 0x10ffff ? String.fromCodePoint(n) : ''; });
-function tagOf(x, name) { const i = x.indexOf('<' + name); if (i < 0) return ''; const a = x.indexOf('>', i); if (x[a - 1] === '/') return ''; const z = x.indexOf('</' + name + '>', a); return z < 0 ? '' : unxml(x.slice(a + 1, z)); }
+function tagOf(x, name) { let i = -1; do i = x.indexOf('<' + name, i + 1); while (i >= 0 && !/[\s>\/]/.test(x[i + name.length + 1] || '')); if (i < 0) return ''; const a = x.indexOf('>', i); if (x[a - 1] === '/') return ''; const z = x.indexOf('</' + name + '>', a); return z < 0 ? '' : unxml(x.slice(a + 1, z)); }
 const idOf = (x, name) => (new RegExp('<t:' + name + ' Id="([^"]+)"').exec(x) || [])[1] || '';
 const isEws = id => typeof id === 'string' && /^[A-Za-z0-9+\/=_-]{20,1500}$/.test(id) && !/^\d+$/.test(id);
 async function viaEws(s, work) {
@@ -478,16 +575,16 @@ const DATES = ['t:DateTimeReceived', 't:DateTimeSent', 't:DateTimeCreated'];
 const whenOf = x => DATES.reduce((at, n) => at || stampOf(tagOf(x, n)), 0);
 const anyDate = x => whenOf(x) || stampOf(x.replace(/<t:Subject>[\s\S]*?<\/t:Subject>/, ''));
 function readList(folder, items) {
-  const odd = items.split(/(?=<t:ItemId )/).slice(1).find(x => !anyDate(x));
   return {
-    ews: true, partial: false, odd: odd ? [...new Set([...odd.matchAll(/<(t:\w+)/g)].map(m => m[1]))].join(' ').slice(0, 300) + ' | ' + tagOf(odd, DATES[0]).slice(0, 40) : '', unseen: +tagOf(folder, 't:UnreadCount') || 0, total: +tagOf(folder, 't:TotalCount') || 0,
-    list: items.split(/(?=<t:ItemId )/).slice(1).map(x => { const from = tagOf(x, 't:From') ? x.slice(x.indexOf('<t:From>'), x.indexOf('</t:From>')) : ''; return { uid: idOf(x, 'ItemId'), seen: tagOf(x, 't:IsRead') !== 'false', at: anyDate(x), subject: tagOf(x, 't:Subject'), name: tagOf(from, 't:Name'), mail: (tagOf(from, 't:EmailAddress').match(/^[^\s@\/]+@\S+$/) || [''])[0] }; })
+    ews: true, partial: false, unseen: +tagOf(folder, 't:UnreadCount') || 0, total: +tagOf(folder, 't:TotalCount') || 0,
+    list: items.split(/(?=<t:ItemId )/).slice(1).map(x => { const from = tagOf(x, 't:From') ? x.slice(x.indexOf('<t:From>'), x.indexOf('</t:From>')) : ''; return { uid: idOf(x, 'ItemId'), seen: { true: true, false: false }[tagOf(x, 't:IsRead')] ?? null, at: anyDate(x), subject: tagOf(x, 't:Subject'), name: tagOf(from, 't:Name'), mail: (tagOf(from, 't:EmailAddress').match(/^[^\s@\/]+@\S+$/) || [''])[0] }; })
   };
 }
 function readMail(x) {
   const type = (/<t:Body [^>]*BodyType="(\w+)"/.exec(x) || [])[1], raw = tagOf(x, 't:Body').slice(0, 400000);
   return {
     ews: true, at: whenOf(x.slice(0, x.indexOf('<t:Body')) + x.slice(x.indexOf('</t:Body>'))), text: raw ? { type: type === 'HTML' ? 'text/html' : 'text/plain', raw } : null,
+    notes: x.split('<t:ItemAttachment>').slice(1).map(f => tagOf(f.split('</t:ItemAttachment>')[0], 't:Name') || 'Message joint'),
     files: x.split('<t:FileAttachment>').slice(1).map(f => f.split('</t:FileAttachment>')[0]).filter(f => tagOf(f, 't:IsInline') !== 'true').map(f => ({ part: idOf(f, 'AttachmentId'), name: tagOf(f, 't:Name'), type: tagOf(f, 't:ContentType'), size: +tagOf(f, 't:Size') || 0, enc: 'base64' }))
   };
 }
@@ -498,7 +595,7 @@ const ewsMails = (s, from) => viaEws(s, async c => readList(
 const plainly = p => p.catch(e => { throw new Fail(e.status === 403 ? 502 : e.status, 'Le serveur de mails n’a pas donné ce contenu (' + e.message + ').'); });
 const ewsMail = (s, id) => plainly(viaEws(s, async c => readMail(await c.call('<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:BodyType>Best</t:BodyType><t:AdditionalProperties>' + uri('item:Attachments') + uri('item:Body') + uri('item:DateTimeReceived') + uri('item:DateTimeSent') + '</t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="' + id + '"/></m:ItemIds></m:GetItem>'))));
 const ewsFile = (s, id) => plainly(viaEws(s, async c => {
-  c.ms = 25000; const x = await c.call('<m:GetAttachment><m:AttachmentIds><t:AttachmentId Id="' + id + '"/></m:AttachmentIds></m:GetAttachment>');
+  c.ms = 25000; c.max = 28e6; const x = await c.call('<m:GetAttachment><m:AttachmentIds><t:AttachmentId Id="' + id + '"/></m:AttachmentIds></m:GetAttachment>');
   const i = x.indexOf('<t:Content>'), z = x.indexOf('</t:Content>', i); if (i < 0 || z < 0) throw new Fail(404, 'pièce jointe introuvable');
   return new Response(x.slice(i + 11, z), { headers: { 'Content-Type': 'application/octet-stream' } });
 }));
@@ -507,6 +604,8 @@ async function anyMails(s, body) {
   const from = body.from ? number(body.from) : 0;
   let first;
   try { return await ewsMails(s, from); } catch (e) { first = e; console.error('ews', e.status, e.message); }
+  // Mot de passe refusé : on n'insiste pas par un autre chemin, pour ne pas bloquer le compte.
+  if (first.status === 403) throw new Fail(403, 'Le serveur de mails refuse ton identifiant ou ton mot de passe.', 'mail');
   try { return await mails(s, from); }
   catch (e) { throw new Fail(502, 'Mails indisponibles. Accès web : ' + first.message + '. IMAP : ' + e.message, first.status === 403 || e.status === 403 ? 'mail' : 'error'); }
 }
@@ -530,8 +629,7 @@ async function calendar(body) {
         continue;
       }
       if (!r.ok) throw new Fail(502, 'Le serveur de Lyon 1 a répondu avec l’erreur ' + r.status + '.');
-      if (Number(r.headers.get('Content-Length')) > 4e6) throw new Fail(413, 'Calendrier trop volumineux.');
-      const text = (await r.text()).trimStart();
+      const text = (await readText(r, 4e6, 'Calendrier trop volumineux.')).replace(/^\uFEFF/, '').trimStart();
       if (!text.startsWith('BEGIN:VCALENDAR')) throw new Fail(422, 'Ce lien ouvre une page, pas un calendrier iCal.');
       return new Response(text, { headers: { 'Content-Type': 'text/calendar; charset=utf-8' } });
     }
@@ -539,34 +637,195 @@ async function calendar(body) {
   } catch (e) { if (e instanceof Fail) throw e; throw new Fail(504, 'Le serveur de Lyon 1 ne répond pas.'); }
 }
 
+// ---------- Assistant IA : la clé est chiffrée dans un cookie illisible par la page ----------
+const AIS = { gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', mistral: 'https://api.mistral.ai/v1', groq: 'https://api.groq.com/openai/v1', openrouter: 'https://openrouter.ai/api/v1', openai: 'https://api.openai.com/v1', anthropic: 'https://api.anthropic.com/v1' };
+const AIKEY = '__Host-md-ai', AIKEY2 = '__Host-md-ai2', AIPATHS = ['ai', 'ai-key', 'ai-off'];
+const BEST = { gemini: [/^gemini-[\d.]+-flash$/, /flash-latest$/, /flash/], mistral: [/^mistral-medium-latest$/, /^mistral-large-latest$/, /^mistral-small-latest$/], groq: [/gpt-oss-120b/, /llama.*70b/], openrouter: [/:free$/], openai: [/^gpt-[\d.]+-mini$/, /^gpt-[\d.]+$/], anthropic: [/sonnet/, /haiku/] };
+const NOCHAT = /embed|tts|image|audio|whisper|moderation|live|realtime|veo|imagen|guard|ocr|transcri|aqa|robotics|computer|dall|sora|instruct|speech|voxtral|lyria|banana|babbage|davinci|omni-mod/i;
+async function aiCall(who, path, body, ms) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (who.v === 'anthropic' && !body) { headers['x-api-key'] = who.k; headers['anthropic-version'] = '2023-06-01'; } else headers.Authorization = 'Bearer ' + who.k;
+  let r, t, j;
+  try { r = await fetch(AIS[who.v] + path, { method: body ? 'POST' : 'GET', headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(ms || 75000) }); t = await r.text(); }
+  catch { throw new Fail(504, 'L’IA ne répond pas. Réessaie dans un instant.'); }
+  try { j = JSON.parse(t); } catch {}
+  if (r.ok && j) return j;
+  const e = (Array.isArray(j) ? j[0] : j) || {}, m = (e.error && (e.error.message || e.error)) || e.message || e.detail || '', why = (typeof m === 'string' ? m : JSON.stringify(m)).split(who.k).join('•••').replace(/\s+/g, ' ').slice(0, 220);
+  if (r.status === 401 || ((r.status === 400 || r.status === 403) && /api.?key|credential/i.test(why))) throw new Fail(403, 'Clé refusée par ce service. Vérifie qu’elle est complète et active.', 'ai-key');
+  if (r.status === 402) throw new Fail(502, 'Plus de crédit sur ce compte IA.', 'ai');
+  if (r.status === 429) throw new Fail(429, 'Limite d’utilisation de l’IA atteinte. Attends un peu ou choisis un autre modèle dans Réglages.', 'ai-limit');
+  if (r.status >= 500) throw new Fail(502, 'Le service d’IA est surchargé (erreur ' + r.status + '). Réessaie dans un instant.', 'ai');
+  throw new Fail(502, 'L’IA a refusé la demande (erreur ' + r.status + (why ? ' : ' + why : '') + ').', 'ai');
+}
+async function aiConnect(who) {
+  const j = await aiCall(who, '/models' + (who.v === 'anthropic' ? '?limit=100' : '')), all = Array.isArray(j) ? j : j.data || [];
+  const ids = [...new Set(all.filter(m => m && m.id && !(m.capabilities && (m.capabilities.completion_chat === false || m.capabilities.function_calling === false)) && !(m.supported_parameters && !m.supported_parameters.includes('tools'))).map(m => String(m.id).replace(/^models\//, '')))].filter(m => !NOCHAT.test(m)).sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
+  const first = [...new Set([...BEST[who.v].flatMap(x => ids.filter(m => x.test(m))), ...ids])];
+  if (!first.length) throw new Fail(502, 'Aucun modèle utilisable avec cette clé.', 'ai');
+  // Dans l'ordre de préférence, avec un vrai appel d'outil : sans outils, l'assistant ne sait rien faire dans l'appli.
+  const tools = [{ type: 'function', function: { name: 'ping', description: 'Vérifie que les outils marchent.', parameters: { type: 'object', properties: { mot: { type: 'string', description: 'Écrire pong' } }, required: ['mot'] } } }];
+  const pack = model => ({ model, models: [...new Set([model, ...first])].slice(0, 80) }); let last, weak = '';
+  for (const model of first.slice(0, 4)) {
+    try {
+      const r = await aiCall(who, '/chat/completions', { model, messages: [{ role: 'user', content: 'Appelle l’outil ping avec mot = pong. Ne réponds pas en texte.' }], tools, ...(who.v === 'anthropic' ? { max_tokens: 300 } : {}) }, 25000);
+      const m = r.choices && r.choices[0] && r.choices[0].message; if (m && m.tool_calls && m.tool_calls.length) return pack(model);
+      weak = weak || model;
+    } catch (e) { last = e; if (e.code === 'ai-key') throw e; }
+  }
+  if (weak) return { ...pack(weak), weak: true };
+  throw last;
+}
+const goodTalk = l => Array.isArray(l) && l.length > 0 && l.length <= 80 && l.every(m => m && /^(system|user|assistant|tool)$/.test(m.role) && (m.content === null || m.content === undefined || typeof m.content === 'string'));
+const goodTools = l => l === undefined || (Array.isArray(l) && l.length <= 40 && l.every(t => t && t.type === 'function' && t.function && /^[a-z_]{3,40}$/.test(t.function.name)));
+async function assistant(request, env, name, body, headers) {
+  const slot = body.slot === 2 ? AIKEY2 : AIKEY;
+  if (name === 'ai-off') { headers.append('Set-Cookie', cookie(slot, '', 0)); return { ok: true }; }
+  if (name === 'ai-key') {
+    const { success } = await env.LIMIT.limit({ key: 'ia ' + ipOf(request) });
+    if (!success) throw new Fail(429, 'Trop d’essais. Attends une minute.', 'blocked');
+    const who = { v: String(body.v), k: String(body.k || '').trim() };
+    if (!Object.hasOwn(AIS, who.v) || !/^[\x21-\x7e]{8,500}$/.test(who.k)) throw new Fail(400, 'Cette clé n’a pas un format valide.');
+    const out = await aiConnect(who); headers.append('Set-Cookie', cookie(slot, await seal(env, 'ai', { ...who, t: Date.now() }), MONTH)); return out;
+  }
+  const c = readCookies(request)[AIKEY], who = c && await unseal(env, 'ai', c);
+  if (!who || !Object.hasOwn(AIS, who.v)) throw new Fail(403, 'Ta clé n’est plus sur cet appareil. Ajoute-la de nouveau.', 'ai-key');
+  if (!/^[\w.:\/@~-]{2,120}$/.test(body.model || '') || !goodTalk(body.messages) || !goodTools(body.tools)) throw new Fail(400, 'Demande invalide.');
+  await quota(env, 'ai|' + c.slice(-40));
+  const j = await aiCall(who, '/chat/completions', { model: body.model, messages: body.messages, ...(Array.isArray(body.tools) && body.tools.length ? { tools: body.tools } : {}), ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) });
+  const m = j.choices && j.choices[0] && j.choices[0].message;
+  if (!m) throw new Fail(502, 'L’IA a renvoyé une réponse vide. Réessaie.', 'ai');
+  if (Date.now() - (who.t || 0) > WEEK) headers.append('Set-Cookie', cookie(AIKEY, await seal(env, 'ai', { v: who.v, k: who.k, t: Date.now() }), MONTH));
+  return { message: { content: m.content || '', tool_calls: m.tool_calls || [] } };
+}
+
+// ---------- Mémoire de l'IA : base D1. Chaque souvenir est chiffré avec SEAL avant d'être écrit ----------
+const MEMS = ['mem', 'mem-put', 'mem-claim', 'mem-done', 'mem-state', 'mem-clear', 'mem-ai', 'mem-vec'];
+// Le propriétaire est une empreinte : l'identifiant Lyon 1 n'est pas écrit dans la base.
+async function ownerOf(env, u) {
+  const k = await crypto.subtle.importKey('raw', unb64(env.SEAL), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return b64(new Uint8Array(await crypto.subtle.sign('HMAC', k, enc.encode('mem|' + u.toLowerCase())))).slice(0, 32);
+}
+const memKeys = v => { if (!Array.isArray(v) || !v.length || v.length > 60 || !v.every(k => /^[a-z0-9]{4,40}$/.test(k))) throw new Fail(400, 'Demande invalide.'); return [...new Set(v)]; };
+async function memory(env, u, name, body, cookies) {
+  if (name === 'mem-ai') return analyst(env, body, cookies);
+  if (name === 'mem-vec') return vectors(env, body);
+  if (!env.MEM) throw new Fail(503, 'La mémoire n’est pas installée.', 'mem');
+  const db = env.MEM, me = await ownerOf(env, u), now = Date.now(), q = (sql, ...v) => db.prepare(sql).bind(...v);
+  try {
+    if (name === 'mem') {
+      const [st, l] = await db.batch([q('SELECT active,last,epoch FROM memstate WHERE owner=?', me), q('SELECT id,upd,blob FROM mem WHERE owner=? AND upd>? ORDER BY upd LIMIT 60', me, Math.max(0, Number(body.since) || 0))]);
+      const s = st.results[0] || { active: 0, last: 0, epoch: 0 }, key = await aes(env), rows = [];
+      for (const x of l.results) {
+        let data = null;
+        if (x.blob) { const [iv, c] = x.blob.split('.').map(unb64); try { data = JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('mem|' + me + '|' + x.id) }, key, c))); } catch { continue; } }
+        rows.push({ id: x.id, data });
+      }
+      const n = l.results.length;
+      return { on: !!s.active, last: s.last, epoch: s.epoch, rows, cur: n ? l.results[n - 1].upd : 0, more: n === 60 };
+    }
+    if (name === 'mem-put') {
+      const rows = body.rows;
+      if (!Array.isArray(rows) || !rows.length || rows.length > 30) throw new Fail(400, 'Demande invalide.');
+      memKeys(rows.map(r => r && r.id));
+      const key = await aes(env), todo = [];
+      for (const [i, r] of rows.entries()) {
+        let blob = '';
+        if (r.data) {
+          const text = JSON.stringify(r.data); if (text.length > 12000) throw new Fail(413, 'Souvenir trop long.');
+          const iv = crypto.getRandomValues(new Uint8Array(12)), c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode('mem|' + me + '|' + r.id) }, key, enc.encode(text)));
+          blob = b64(iv) + '.' + b64(c);
+        }
+        todo.push(q('INSERT INTO mem(owner,id,upd,blob) VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET upd=excluded.upd, blob=excluded.blob', me, r.id, now * 100 + i, blob));
+      }
+      await db.batch(todo); return { ok: true };
+    }
+    // Un mail n'est analysé qu'une fois, même si l'iPhone et le PC sont ouverts ensemble.
+    if (name === 'mem-claim') {
+      const keys = memKeys(body.keys);
+      const got = await db.batch(keys.map(k => q('INSERT INTO seen(owner,k,done,at) VALUES(?,?,0,?) ON CONFLICT(owner,k) DO UPDATE SET at=excluded.at WHERE done=0 AND at<? RETURNING k', me, k, now, now - 600000)));
+      const mine = got.flatMap(r => r.results.map(x => x.k)), rest = keys.filter(k => !mine.includes(k));
+      const done = rest.length ? (await db.batch(rest.map(k => q('SELECT k FROM seen WHERE owner=? AND k=? AND done=1', me, k)))).flatMap(r => r.results.map(x => x.k)) : [];
+      return { mine, done };
+    }
+    if (name === 'mem-done') { await db.batch(memKeys(body.keys).map(k => body.ok ? q('UPDATE seen SET done=1, at=? WHERE owner=? AND k=?', now, me, k) : q('DELETE FROM seen WHERE owner=? AND k=? AND done=0', me, k))); return { ok: true }; }
+    if (name === 'mem-state') {
+      if (typeof body.on === 'boolean') await q('INSERT INTO memstate(owner,active) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET active=excluded.active', me, +body.on).run();
+      else await q('UPDATE memstate SET last=? WHERE owner=?', now, me).run();
+      return { ok: true, last: now };
+    }
+    // Vider : les lignes sont vraiment supprimées. Le numéro d'époque fait effacer la copie des autres appareils.
+    await db.batch([q('DELETE FROM mem WHERE owner=?', me), q('DELETE FROM seen WHERE owner=?', me), q('INSERT INTO memstate(owner,active,last,epoch) VALUES(?,0,0,?) ON CONFLICT(owner) DO UPDATE SET active=0, last=0, epoch=excluded.epoch', me, now)]);
+    return { ok: true, epoch: now };
+  } catch (e) {
+    if (e instanceof Fail) throw e;
+    const why = String((e && e.message) || e); console.error('mem', name, why.slice(0, 200));
+    throw new Fail(503, /daily/i.test(why) ? 'Limite gratuite de la mémoire atteinte pour aujourd’hui.' : 'La mémoire ne répond pas. Réessaie dans un instant.', 'mem');
+  }
+}
+const cfFail = e => { const why = String((e && e.message) || e); console.error('workers ai', why.slice(0, 200)); return /neuron|4006|quota|allocation|429|capacity/i.test(why) ? new Fail(429, 'Limite gratuite de l’analyse atteinte pour aujourd’hui.', 'ai-limit') : new Fail(502, 'L’analyse ne répond pas. Réessaie dans un instant.', 'ai'); };
+// Deuxième IA : celle de la clé n° 2, sinon Cloudflare Workers AI, sans clé.
+async function analyst(env, body, cookies) {
+  const messages = body.messages;
+  if (!Array.isArray(messages) || !messages.length || messages.length > 6 || !messages.every(m => m && /^(system|user|assistant)$/.test(m.role) && typeof m.content === 'string') || JSON.stringify(messages).length > 60000) throw new Fail(400, 'Demande invalide.');
+  const who = cookies[AIKEY2] && await unseal(env, 'ai', cookies[AIKEY2]);
+  let j;
+  if (body.model && who && Object.hasOwn(AIS, who.v)) {
+    if (!/^[\w.:\/@~-]{2,120}$/.test(body.model)) throw new Fail(400, 'Demande invalide.');
+    j = await aiCall(who, '/chat/completions', { model: body.model, messages, ...(who.v === 'anthropic' ? { max_tokens: 4096 } : {}) });
+  } else {
+    if (!env.AI) throw new Fail(503, 'L’analyse n’est pas installée.', 'ai');
+    try { j = await env.AI.run(body.fast ? '@cf/openai/gpt-oss-20b' : '@cf/openai/gpt-oss-120b', { messages, max_tokens: 6000, reasoning_effort: body.fast ? 'low' : 'medium' }); } catch (e) { throw cfFail(e); }
+  }
+  const m = j.choices && j.choices[0] && j.choices[0].message, c = m ? m.content : j.response;
+  const text = Array.isArray(c) ? c.map(x => (x && x.text) || '').join('') : String(c || '');
+  if (!text) throw new Fail(502, 'L’analyse a renvoyé une réponse vide.', 'ai');
+  return { text };
+}
+// Empreintes de sens (1024 nombres réduits à 1 octet) pour chercher par similarité.
+async function vectors(env, body) {
+  const texts = body.texts;
+  if (!Array.isArray(texts) || !texts.length || texts.length > 20 || !texts.every(t => typeof t === 'string' && t.length <= 1000)) throw new Fail(400, 'Demande invalide.');
+  if (!env.AI) throw new Fail(503, 'L’analyse n’est pas installée.', 'ai');
+  let j; try { j = await env.AI.run('@cf/baai/bge-m3', { text: texts }); } catch (e) { throw cfFail(e); }
+  return { v: j.data.map(d => { let top = 1e-9; for (const x of d) top = Math.max(top, Math.abs(x)); return b64(new Uint8Array(Int8Array.from(d, x => Math.round(x / top * 127)).buffer)); }) };
+}
+
 // ---------- Entrée ----------
 const SERVICES = { grades, moodle, course, activity, file: moodleFile, doc: moodleDoc, mascol, mails: anyMails, mail: anyMail, part: anyFile };
+const ipOf = r => r.headers.get('CF-Connecting-IP') || 'x';
+// Limite large, comptée par session et par type de demande : le Wi-Fi partagé de la fac ne pénalise personne.
+async function quota(env, key) { if (!env.LIMIT2) return; const { success } = await env.LIMIT2.limit({ key }); if (!success) throw new Fail(429, 'Trop de demandes. Attends une minute.', 'busy'); }
 async function api(request, env, name) {
   const headers = new Headers({ ...SAFE, 'Cache-Control': 'no-store' });
   try {
     if (request.method !== 'POST') throw new Fail(405, 'Méthode refusée.');
     if (request.headers.get('Origin') !== new URL(request.url).origin) throw new Fail(403, 'Origine refusée.');
-    const raw = await request.text();
-    if (raw.length > 8000) throw new Fail(413, 'Demande trop longue.');
+    const raw = await readText(request, name === 'ai' || name.startsWith('mem') ? 600000 : 8000, 'Demande trop longue.');
     let body; try { body = JSON.parse(raw || '{}') || {}; } catch { throw new Fail(400, 'Demande invalide.'); }
     let out;
-    if (name === 'calendar') out = await calendar(body);
-    else if (name === 'logout') { clearSession(headers); out = { ok: true }; }
+    if (name === 'calendar') { await quota(env, 'calendar|' + ipOf(request)); out = await calendar(body); }
+    else if (AIPATHS.includes(name)) out = await assistant(request, env, name, body, headers);
+    else if (name === 'logout') { clearSession(headers, body.all === true); out = { ok: true }; }
     else if (name === 'login') {
-      const { success } = await env.LIMIT.limit({ key: request.headers.get('CF-Connecting-IP') || 'x' });
+      const s = { u: String(body.u || '').trim(), p: String(body.p || ''), g: b64(crypto.getRandomValues(new Uint8Array(12))), t: 0, jar: {}, before: '{}' };
+      await quota(env, 'login|' + ipOf(request));
+      const { success } = await env.LIMIT.limit({ key: ipOf(request) + '|' + s.u.toLowerCase().slice(0, 80) });
       if (!success) throw new Fail(429, 'Trop d’essais. Attends une minute.', 'blocked');
-      const s = { u: String(body.u || '').trim(), p: String(body.p || ''), jar: {}, before: '' };
       if (!/^[\w.-]{3,80}$/.test(s.u) || !s.p || s.p.length > 300) throw new Fail(400, 'Remplis ton identifiant et ton mot de passe.');
       await authenticate(s, await browse(s, CAS));
       if (!(s.jar['cas.univ-lyon1.fr'] || {})['TGC-CAS']) throw new Fail(502, 'Lyon 1 n’a pas ouvert de session. Vérifie ton compte sur le site de la fac.');
       await setSession(env, s, headers); out = { ok: true };
     } else if (Object.hasOwn(SERVICES, name)) {
-      const c = readCookies(request), id = c[ID] && await unseal(env, 'id', c[ID]);
-      if (!id) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
-      const jar = (c[JAR] && await unseal(env, 'jar', c[JAR])) || {};
-      const s = { u: id.u, p: id.p, jar, before: JSON.stringify(jar) };
+      const s = await openSession(request, env);
+      if (!s) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
+      await quota(env, name + '|' + s.g + '|' + s.u);
       out = await SERVICES[name](s, body);
       await setSession(env, s, headers);
+    } else if (MEMS.includes(name)) {
+      const s = await openSession(request, env);
+      if (!s) throw new Fail(401, 'Connecte-toi à ton compte Lyon 1.', 'login');
+      await quota(env, name + '|' + s.g + '|' + s.u);
+      out = await memory(env, s.u, name, body, readCookies(request));
     } else throw new Fail(404, 'Introuvable.');
     if (out instanceof Response) { for (const [k, v] of out.headers) headers.set(k, v); return new Response(out.body, { headers }); }
     return Response.json(out, { headers });
@@ -587,3 +846,4 @@ export default {
     return new Response(request.method === 'HEAD' ? null : f[0], { headers: { ...SAFE, 'Content-Type': f[1] } });
   }
 };
+

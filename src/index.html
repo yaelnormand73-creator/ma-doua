@@ -19,21 +19,21 @@
 <div class="sky" aria-hidden="true"></div>
 <main id="view"></main>
 <nav id="nav" class="glass" aria-label="Navigation principale"></nav>
-<dialog id="linkDialog"><form id="linkForm" novalidate>
+<dialog id="linkDialog" aria-labelledby="linkTitle"><form id="linkForm" novalidate>
 <h2 id="linkTitle">Ajouter un lien</h2>
 <label>Nom<input id="linkName" maxlength="40" autocomplete="off" placeholder="Bibliothèque"></label>
 <label>Adresse<input id="linkUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="none" placeholder="https://…"></label>
 <p class="error" id="linkError" role="alert"></p>
 <div class="actions"><button class="btn">Enregistrer</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
 </form></dialog>
-<dialog id="courseDialog"><div id="courseBody"></div><div class="actions"><button class="btn soft" data-action="close">Fermer</button></div></dialog>
-<dialog id="importDialog"><form id="importForm">
+<dialog id="courseDialog" aria-label="Détail du cours"><div id="courseBody"></div><div class="actions"><button class="btn soft" data-action="close">Fermer</button></div></dialog>
+<dialog id="importDialog" aria-label="Importer des liens"><form id="importForm">
 <h2>Importer des liens</h2>
 <label>Colle ici les liens copiés depuis ton autre appareil<textarea id="importText" rows="6" autocapitalize="none" spellcheck="false"></textarea></label>
 <p class="error" id="importError" role="alert"></p>
 <div class="actions"><button class="btn">Importer</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
 </form></dialog>
-<dialog id="loginDialog"><form id="loginForm" novalidate>
+<dialog id="loginDialog" aria-label="Compte Lyon 1"><form id="loginForm" novalidate>
 <h2>Compte Lyon 1</h2>
 <p class="muted small mt">Les mêmes identifiants que sur le site de la fac.</p>
 <label>Identifiant<input id="loginUser" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="p1234567"></label>
@@ -41,7 +41,40 @@
 <p class="error" id="loginError" role="alert"></p>
 <div class="actions"><button class="btn" id="loginGo">Se connecter</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
 </form></dialog>
-<dialog id="sheet" class="sheet"><div class="sheethead"><button class="iconbtn" id="sheetBack" data-action="back" aria-label="Retour" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg></button><div><h2 id="sheetTitle"></h2><p class="muted small" id="sheetSub"></p></div><button class="round" data-action="close" aria-label="Fermer"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button></div><div id="sheetBody"></div></dialog>
+<dialog id="sheet" class="sheet" aria-labelledby="sheetTitle"><div class="sheethead"><button class="iconbtn" id="sheetBack" data-action="back" aria-label="Retour" hidden><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg></button><div><h2 id="sheetTitle"></h2><p class="muted small" id="sheetSub"></p></div><button class="round" data-action="close" aria-label="Fermer"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button></div><div id="sheetBody"></div></dialog>
+<form id="aiBar" class="glass" hidden><textarea id="aiText" rows="1" maxlength="4000" placeholder="Pose ta question…" aria-label="Message pour l’assistant" enterkeyhint="send"></textarea><button id="aiSend" aria-label="Envoyer"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button></form>
+<dialog id="aiDialog" aria-label="Assistant IA"><form id="aiForm" novalidate>
+<h2>Assistant IA</h2>
+<label>Service<select id="aiName"><option value="gemini">Google Gemini</option><option value="mistral">Mistral</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option><option value="openai">OpenAI (ChatGPT)</option><option value="anthropic">Anthropic (Claude)</option></select></label>
+<p class="muted small mt"><span id="aiAbout"></span> <a class="inlink" id="aiGet" target="_blank" rel="noopener noreferrer">Obtenir une clé</a></p>
+<label>Clé API<input id="aiKey" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Colle ta clé ici"></label>
+<p class="muted small mt">Ta clé est chiffrée et gardée sur cet appareil. Pour te répondre, l’assistant envoie à ce service ta question et les infos utiles : mails, notes, cours.</p>
+<p class="error" id="aiError" role="alert"></p>
+<div class="actions"><button class="btn" id="aiGo">Activer</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
+</form></dialog>
+<dialog id="eventDialog" aria-labelledby="eventTitle"><form id="eventForm" novalidate>
+<h2 id="eventTitle">Ajouter un événement</h2>
+<label>Titre<input id="eventName" maxlength="120" autocomplete="off" placeholder="Colle de maths"></label>
+<label class="tick"><input id="eventAll" type="checkbox"> Toute la journée</label>
+<div class="duo"><label>Premier jour<input id="eventDay" type="date"></label><label>Dernier jour<input id="eventLast" type="date"></label></div>
+<div class="duo" id="eventHours"><label>Début<input id="eventFrom" type="time"></label><label>Fin<input id="eventTo" type="time"></label></div>
+<label>Lieu<input id="eventPlace" maxlength="120" autocomplete="off" placeholder="Facultatif"></label>
+<p class="muted small mt" id="eventHint">Ce changement reste dans l’appli. Rien n’est modifié sur le site de la fac.</p>
+<p class="error" id="eventError" role="alert"></p>
+<div class="actions"><button class="btn">Enregistrer</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
+</form></dialog>
+<dialog id="memDialog" aria-label="Corriger un souvenir"><form id="memForm" novalidate>
+<h2>Corriger</h2>
+<label>Titre<input id="memTitre" maxlength="160" autocomplete="off"></label>
+<label>Type<select id="memType"><option value="devoir">Devoir</option><option value="controle">Contrôle</option><option value="colle">Colle</option><option value="evenement">Événement</option><option value="cours">Cours</option><option value="annonce">Annonce</option><option value="changement">Changement</option><option value="rappel">Rappel</option><option value="perso">Perso</option></select></label>
+<label>Matière<input id="memMat" maxlength="80" autocomplete="off" placeholder="Facultatif"></label>
+<div class="duo"><label>Jour<input id="memDay" type="date"></label><label>Heure<input id="memHour" type="time"></label></div>
+<label>Détail<textarea id="memTxt" rows="3" maxlength="400"></textarea></label>
+<label>Statut<select id="memSt"><option value="actif">Actif</option><option value="termine">Terminé</option><option value="annule">Annulé</option><option value="obsolete">Obsolète</option></select></label>
+<p class="error" id="memError" role="alert"></p>
+<div class="actions"><button class="btn">Enregistrer</button><button type="button" class="btn soft" data-action="close">Annuler</button></div>
+</form></dialog>
+<div id="fresh" class="glass" role="status" hidden><span>Nouvelle version disponible</span><button class="textbtn" data-action="update">Recharger</button></div>
 <div id="toast" popover="manual" role="status" aria-live="polite"></div>
 <svg id="lens" width="0" height="0" aria-hidden="true"></svg>
 <script src="/app.js" defer></script>
