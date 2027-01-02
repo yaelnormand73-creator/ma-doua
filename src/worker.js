@@ -581,9 +581,10 @@ function readList(folder, items) {
   };
 }
 function readMail(x) {
-  const type = (/<t:Body [^>]*BodyType="(\w+)"/.exec(x) || [])[1], raw = tagOf(x, 't:Body').slice(0, 400000);
+  // Les pièces jointes sont mises à part : un message joint a son propre contenu et ses propres dates.
+  const own = x.replace(/<t:Attachments>[\s\S]*?<\/t:Attachments>/g, ''), type = (/<t:Body [^>]*BodyType="(\w+)"/.exec(own) || [])[1], raw = tagOf(own, 't:Body').slice(0, 400000);
   return {
-    ews: true, at: whenOf(x.slice(0, x.indexOf('<t:Body')) + x.slice(x.indexOf('</t:Body>'))), text: raw ? { type: type === 'HTML' ? 'text/html' : 'text/plain', raw } : null,
+    ews: true, at: whenOf(own), text: raw ? { type: type === 'HTML' ? 'text/html' : 'text/plain', raw } : null,
     notes: x.split('<t:ItemAttachment>').slice(1).map(f => tagOf(f.split('</t:ItemAttachment>')[0], 't:Name') || 'Message joint'),
     files: x.split('<t:FileAttachment>').slice(1).map(f => f.split('</t:FileAttachment>')[0]).filter(f => tagOf(f, 't:IsInline') !== 'true').map(f => ({ part: idOf(f, 'AttachmentId'), name: tagOf(f, 't:Name'), type: tagOf(f, 't:ContentType'), size: +tagOf(f, 't:Size') || 0, enc: 'base64' }))
   };
@@ -968,31 +969,77 @@ async function pushApi(env, u, name, body) {
     return { ok: true };
   } catch (e) { if (e instanceof Fail) throw e; console.error('push', name, String((e && e.message) || e).slice(0, 160)); throw new Fail(503, 'Les notifications ne répondent pas. Réessaie dans un instant.', 'push'); }
 }
+// Jours d'une règle de répétition (norme RFC 5545). Même fonction dans worker.js et app.js.txt : à modifier ensemble.
+function ruleDays(r, first, end) {
+  if (!/^(DAILY|WEEKLY|MONTHLY|YEARLY)$/.test(r.FREQ) || r.BYWEEKNO || r.BYYEARDAY || r.BYHOUR || r.BYMINUTE || r.BYSECOND) return [];
+  const DAY = 864e5, WD = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'], ints = v => String(v || '').split(',').map(Number).filter(n => Number.isInteger(n) && n), dow = u => new Date(u).getUTCDay();
+  const by = String(r.BYDAY || '').split(',').map(x => /^([+-]?\d{1,2})?(SU|MO|TU|WE|TH|FR|SA)$/.exec(x.trim())).filter(Boolean).map(m => [+(m[1] || 0), WD.indexOf(m[2])]);
+  const md = ints(r.BYMONTHDAY), mo = ints(r.BYMONTH), pos = ints(r.BYSETPOS), step = Math.max(1, Math.floor(+r.INTERVAL) || 1), max = r.COUNT === undefined ? 750 : Math.min(750, Math.max(1, +r.COUNT || 1));
+  const f = new Date(first), y = f.getUTCFullYear(), m = f.getUTCMonth(), d = f.getUTCDate(), wk = Math.max(0, r.WKST ? WD.indexOf(r.WKST) : 1), out = [];
+  const span = (a, z) => { const l = []; for (let u = a; u <= z; u += DAY) l.push(u); return l; }, onDay = u => !by.length || by.some(b => b[1] === dow(u)), onMonth = u => !mo.length || mo.includes(new Date(u).getUTCMonth() + 1);
+  const size = u => { const x = new Date(u); return new Date(Date.UTC(x.getUTCFullYear(), x.getUTCMonth() + 1, 0)).getUTCDate(); }, onDate = u => { const n = new Date(u).getUTCDate(); return !md.length || md.includes(n) || md.includes(n - size(u) - 1); };
+  const ranked = (a, z) => by.flatMap(([n, w]) => { const l = span(a, z).filter(u => dow(u) === w); return n ? l.slice(n > 0 ? n - 1 : n, n > 0 ? n : n + 1 || undefined) : l; });
+  const month = (yy, mm) => { const a = Date.UTC(yy, mm, 1), z = a + (size(a) - 1) * DAY; return md.length ? span(a, z).filter(u => onDate(u) && onDay(u)) : by.length ? ranked(a, z) : d <= size(a) ? [a + (d - 1) * DAY] : []; };
+  for (let i = 0; i < 4000 && out.length < max; i++) {
+    let a, l;
+    if (r.FREQ === 'DAILY') { a = first + i * step * DAY; l = [a].filter(u => onDay(u) && onDate(u) && onMonth(u)); }
+    else if (r.FREQ === 'WEEKLY') { a = first - ((dow(first) - wk + 7) % 7) * DAY + i * step * 7 * DAY; l = span(a, a + 6 * DAY).filter(u => (by.length ? onDay(u) : dow(u) === dow(first)) && onMonth(u)); }
+    else if (r.FREQ === 'MONTHLY') { a = Date.UTC(y, m + i * step, 1); l = onMonth(a) ? month(y, m + i * step) : []; }
+    else { const yy = y + i * step; a = Date.UTC(yy, 0, 1); l = !mo.length && !md.length && by.length ? ranked(a, Date.UTC(yy, 11, 31)) : (mo.length ? mo.map(x => x - 1) : md.length ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [m]).flatMap(x => month(yy, x)); }
+    if (a > end) break;
+    l = [...new Set(l)].sort((p, q) => p - q); if (pos.length) l = l.filter((_, k) => pos.includes(k + 1) || pos.includes(k - l.length));
+    for (const v of l) if (v >= first && v <= end && out.length < max) out.push(v);
+  }
+  return out;
+}
+const ruleOf = t => Object.fromEntries(t.toUpperCase().split(';').map(x => x.split('=')));
 // Lecture rapide du calendrier : seuls les cours de la période sont analysés, pour rester dans l'offre gratuite.
 function nearEvents(text, from, to) {
-  const out = [], ymd = t => new Date(t).toISOString().slice(0, 10).replace(/-/g, ''), lo = ymd(from - 864e5), hi = ymd(to + 864e5);
+  const DAY = 864e5, out = [], series = [], apart = new Set(), ymd = t => new Date(t).toISOString().slice(0, 10).replace(/-/g, ''), lo = ymd(from - DAY), hi = ymd(to + DAY);
   const when = l => { const m = l && /^([^:]*):(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)?(Z)?/.exec(l); if (!m) return 0; const u = Date.UTC(+m[2], m[3] - 1, +m[4], +m[5], +m[6], +(m[7] || 0)); return m[8] ? u : /TZID/i.test(m[1]) && !/Europe\/Paris/i.test(m[1]) ? 0 : fromParis(u); };
   for (let i = 0; (i = text.indexOf('BEGIN:VEVENT', i)) >= 0;) {
     const z = text.indexOf('END:VEVENT', i); if (z < 0) break; const raw = text.slice(i, z); i = z;
-    const d = /DTSTART[^:\r\n]*:(\d{8})/.exec(raw); if (!d || d[1] < lo || d[1] > hi) continue;
-    const b = raw.replace(/\r?\n[ \t]/g, ''); if (/^(?:RRULE|RDATE|RECURRENCE-ID|STATUS:CANCELLED)/m.test(b)) continue;
+    const d = /DTSTART[^:\r\n]*:(\d{8})/.exec(raw), lone = raw.includes('RECURRENCE-ID'), many = !lone && /^(?:RRULE|RDATE)[:;]/m.test(raw); if (!d || (!lone && (d[1] > hi || (!many && d[1] < lo)))) continue;
+    const b = raw.replace(/\r?\n[ \t]/g, '');
     const get = n => (new RegExp('^' + n + '((?:;[^:\\r\\n]*)?:[^\\r\\n]*)', 'm').exec(b) || [])[1], val = n => { const l = get(n); return l ? l.slice(l.indexOf(':') + 1).replace(/\\([nN,;\\])/g, (_, c) => c === 'n' || c === 'N' ? '\n' : c).trim() : ''; };
-    const s = when(get('DTSTART')), e = when(get('DTEND')) || s + 36e5; if (!s || e <= from || s >= to) continue;
-    out.push({ u: 'u|' + val('UID'), t: val('SUMMARY') || 'Cours', p: val('LOCATION').slice(0, 80), s, e });
+    const uid = val('UID'), rid = lone ? when(get('RECURRENCE-ID')) : 0; if (lone) { if (!rid) continue; apart.add(uid + '|' + rid); }
+    if (/^STATUS:CANCELLED/m.test(b)) continue;
+    const s = when(get('DTSTART')), len = Math.max(0, (when(get('DTEND')) || s + 36e5) - s), x = { t: val('SUMMARY') || 'Cours', p: val('LOCATION').slice(0, 80) }; if (!s) continue;
+    if (many) { series.push({ uid, s, len, x, b, utc: /Z\s*$/.test(get('DTSTART')), rule: val('RRULE') }); continue; }
+    if (s + len > from && s < to) out.push({ u: 'u|' + uid + (lone ? '|' + rid : ''), ...x, s, e: s + len });
+  }
+  // Cours répétés : une ligne par date, avec le même identifiant que dans l'application (UID + date).
+  for (const c of series) {
+    const all = n => c.b.split(/\r?\n/).filter(l => l.startsWith(n)).flatMap(l => { const k = l.indexOf(':'); return l.slice(k + 1).split(',').map(v => when(l.slice(0, k + 1) + v.split('/')[0])).filter(Boolean); });
+    const wall = c.utc ? c.s : c.s + parisOff(c.s), first = Math.floor(wall / DAY) * DAY, real = u => c.utc ? u : fromParis(u); let starts = [c.s];
+    if (c.rule) {
+      const r = ruleOf(c.rule), m = /^(\d{4})(\d\d)(\d\d)(?:T(\d\d)(\d\d)(\d\d)?(Z)?)?/.exec(r.UNTIL || ''), v = m && Date.UTC(+m[1], m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0)), lim = !m ? c.s + 730 * DAY : m[7] ? v : m[4] ? real(v) : fromParis(v) + DAY - 1;
+      const l = ruleDays(r, first, Math.min(lim, to) + DAY).map(u => real(u + wall - first)).filter(t => t <= lim); if (l.length) starts = l;
+    }
+    const ex = new Set(all('EXDATE'));
+    for (const t of new Set([...starts, ...all('RDATE')])) if (!ex.has(t) && !apart.has(c.uid + '|' + t) && t + c.len > from && t < to) out.push({ u: c.uid ? 'u|' + c.uid + '|' + t : 'u|', ...c.x, s: t, e: t + c.len });
   }
   return out;
 }
 // Compare le calendrier de la fac au dernier état connu, met cet état à jour et renvoie les messages utiles.
 function pushDiff(d, list, now, to) {
   const uid = new Map(list.map(x => [x.u, x])), key = new Map(list.map(x => [x.s + '|' + x.t, x])), known = new Set(d.hide), used = new Set(), keep = [], gone = [], msgs = []; let looked = 0;
+  const moved = (e, m) => ['Cours déplacé', e.t + ' : ' + dayName(m.s, now) + ' à ' + clock(m.s) + (m.p ? ', ' + m.p : '') + ' (avant : ' + dayName(e.s, now) + ' à ' + clock(e.s) + ')'];
   for (const e of d.ev) {
     known.add(e.k); known.add(e.s + '|' + e.t); if (e.e <= now) continue;
     const m = uid.get(e.k) || key.get(e.k) || (e.k && key.get(e.s + '|' + e.t)); if (m) used.add(m);
     if (e.m || e.s <= now || e.s >= to) { keep.push(e); continue; }
     looked++; if (!m) { gone.push(e); continue; }
-    if (m.s !== e.s) msgs.push(['Cours déplacé', e.t + ' : ' + dayName(m.s, now) + ' à ' + clock(m.s) + (m.p ? ', ' + m.p : '') + ' (avant : ' + dayName(e.s, now) + ' à ' + clock(e.s) + ')']);
+    if (m.s !== e.s) msgs.push(moved(e, m));
     else if (m.p !== e.p && m.p) msgs.push([e.p ? 'Salle changée' : 'Salle indiquée', e.t + ', ' + dayName(e.s, now) + ' à ' + clock(e.s) + ' : ' + m.p + (e.p ? ' (avant : ' + e.p + ')' : '')]);
     keep.push({ ...e, s: m.s, e: m.e, p: m.p });
+  }
+  // Une série qui change d'heure : chaque date est rapprochée de la nouvelle date la plus proche de la même série.
+  const base = k => (/^(u\|.+)\|\d{9,}$/.exec(k) || [])[1];
+  for (const e of gone.slice()) {
+    const k = base(e.k); if (!k) continue;
+    const m = list.filter(x => base(x.u) === k && !used.has(x) && !known.has(x.u) && x.s > now && Math.abs(x.s - e.s) < 3024e5).sort((a, b) => Math.abs(a.s - e.s) - Math.abs(b.s - e.s))[0]; if (!m) continue;
+    used.add(m); gone.splice(gone.indexOf(e), 1); keep.push({ ...e, k: m.u, s: m.s, e: m.e, p: m.p }); msgs.push(moved(e, m));
   }
   // Beaucoup de cours disparus d'un coup : plutôt un calendrier incomplet, donc on garde tout sans alerter.
   if (gone.length > 3 && gone.length > looked / 2) keep.push(...gone);

@@ -94,23 +94,35 @@ function icsDate(v, tz){
   const all = !m[4], z = m[7] ? 'UTC' : all ? '' : tz || '';
   return {t:z === 'UTC' ? Date.UTC(...n) : wall(n, z), all, n, tz:z};
 }
+// Jours d'une règle de répétition (norme RFC 5545). Même fonction dans worker.js et app.js.txt : à modifier ensemble.
+function ruleDays(r, first, end) {
+  if (!/^(DAILY|WEEKLY|MONTHLY|YEARLY)$/.test(r.FREQ) || r.BYWEEKNO || r.BYYEARDAY || r.BYHOUR || r.BYMINUTE || r.BYSECOND) return [];
+  const DAY = 864e5, WD = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'], ints = v => String(v || '').split(',').map(Number).filter(n => Number.isInteger(n) && n), dow = u => new Date(u).getUTCDay();
+  const by = String(r.BYDAY || '').split(',').map(x => /^([+-]?\d{1,2})?(SU|MO|TU|WE|TH|FR|SA)$/.exec(x.trim())).filter(Boolean).map(m => [+(m[1] || 0), WD.indexOf(m[2])]);
+  const md = ints(r.BYMONTHDAY), mo = ints(r.BYMONTH), pos = ints(r.BYSETPOS), step = Math.max(1, Math.floor(+r.INTERVAL) || 1), max = r.COUNT === undefined ? 750 : Math.min(750, Math.max(1, +r.COUNT || 1));
+  const f = new Date(first), y = f.getUTCFullYear(), m = f.getUTCMonth(), d = f.getUTCDate(), wk = Math.max(0, r.WKST ? WD.indexOf(r.WKST) : 1), out = [];
+  const span = (a, z) => { const l = []; for (let u = a; u <= z; u += DAY) l.push(u); return l; }, onDay = u => !by.length || by.some(b => b[1] === dow(u)), onMonth = u => !mo.length || mo.includes(new Date(u).getUTCMonth() + 1);
+  const size = u => { const x = new Date(u); return new Date(Date.UTC(x.getUTCFullYear(), x.getUTCMonth() + 1, 0)).getUTCDate(); }, onDate = u => { const n = new Date(u).getUTCDate(); return !md.length || md.includes(n) || md.includes(n - size(u) - 1); };
+  const ranked = (a, z) => by.flatMap(([n, w]) => { const l = span(a, z).filter(u => dow(u) === w); return n ? l.slice(n > 0 ? n - 1 : n, n > 0 ? n : n + 1 || undefined) : l; });
+  const month = (yy, mm) => { const a = Date.UTC(yy, mm, 1), z = a + (size(a) - 1) * DAY; return md.length ? span(a, z).filter(u => onDate(u) && onDay(u)) : by.length ? ranked(a, z) : d <= size(a) ? [a + (d - 1) * DAY] : []; };
+  for (let i = 0; i < 4000 && out.length < max; i++) {
+    let a, l;
+    if (r.FREQ === 'DAILY') { a = first + i * step * DAY; l = [a].filter(u => onDay(u) && onDate(u) && onMonth(u)); }
+    else if (r.FREQ === 'WEEKLY') { a = first - ((dow(first) - wk + 7) % 7) * DAY + i * step * 7 * DAY; l = span(a, a + 6 * DAY).filter(u => (by.length ? onDay(u) : dow(u) === dow(first)) && onMonth(u)); }
+    else if (r.FREQ === 'MONTHLY') { a = Date.UTC(y, m + i * step, 1); l = onMonth(a) ? month(y, m + i * step) : []; }
+    else { const yy = y + i * step; a = Date.UTC(yy, 0, 1); l = !mo.length && !md.length && by.length ? ranked(a, Date.UTC(yy, 11, 31)) : (mo.length ? mo.map(x => x - 1) : md.length ? [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] : [m]).flatMap(x => month(yy, x)); }
+    if (a > end) break;
+    l = [...new Set(l)].sort((p, q) => p - q); if (pos.length) l = l.filter((_, k) => pos.includes(k + 1) || pos.includes(k - l.length));
+    for (const v of l) if (v >= first && v <= end && out.length < max) out.push(v);
+  }
+  return out;
+}
+const ruleOf = t => Object.fromEntries(t.toUpperCase().split(';').map(x => x.split('=')));
 // Dates d'un cours répété, en gardant la même heure locale au changement d'heure.
 function repeats(rule, s){
-  const r = Object.fromEntries(rule.split(';').map(x => x.split('='))), step = Math.max(1, +r.INTERVAL || 1), until = r.UNTIL ? icsDate(r.UNTIL, s.tz) : null, max = Math.min(+r.COUNT || 750, 750), out = [];
-  const lim = until ? until.t + (until.all ? 864e5 - 1 : 0) : s.t + 730 * 864e5, first = Date.UTC(s.n[0], s.n[1], s.n[2]), dow = new Date(first).getUTCDay();
-  const days = (r.BYDAY || '').split(',').map(x => ['SU','MO','TU','WE','TH','FR','SA'].indexOf(x.slice(-2))).filter(x => x >= 0);
-  const at = u => { const d = new Date(u); return wall([d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), ...s.n.slice(3)], s.tz); };
-  if (r.FREQ === 'DAILY' || r.FREQ === 'WEEKLY') {
-    const week = first - ((dow + 6) % 7) * 864e5, want = days.length ? days : r.FREQ === 'WEEKLY' ? [dow] : [0, 1, 2, 3, 4, 5, 6];
-    for (let i = 0; i < 4000 && out.length < max; i++) {
-      const u = first + i * 864e5; if (u > lim + 2 * 864e5) break;
-      if (!want.includes(new Date(u).getUTCDay()) || (r.FREQ === 'DAILY' ? i : Math.floor((u - week) / 6048e5)) % step) continue;
-      const t = at(u); if (t > lim) break; out.push(t);
-    }
-  } else if ((r.FREQ === 'MONTHLY' || r.FREQ === 'YEARLY') && !r.BYDAY && !r.BYMONTHDAY && !r.BYSETPOS) {
-    for (let i = 0; i < 240 && out.length < max; i++) { const u = Date.UTC(s.n[0], s.n[1] + i * step * (r.FREQ === 'YEARLY' ? 12 : 1), s.n[2]); if (new Date(u).getUTCDate() !== s.n[2]) continue; const t = at(u); if (t > lim) break; out.push(t); }
-  }
-  return out.length ? out : [s.t];
+  const r = ruleOf(rule), until = r.UNTIL ? icsDate(r.UNTIL, s.tz) : null, lim = until ? until.t + (until.all ? 864e5 - 1 : 0) : s.t + 730 * 864e5;
+  const l = ruleDays(r, Date.UTC(s.n[0], s.n[1], s.n[2]), lim + 864e5).map(u => { const d = new Date(u); return wall([d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), ...s.n.slice(3)], s.tz); }).filter(t => t <= lim);
+  return l.length ? l : [s.t];
 }
 function parseIcs(text){
   const raw = [], out = []; let e = null, deep = 0;
@@ -170,7 +182,9 @@ function rekey(list){
 merge();
 const hash = s => { let h = 5381; for (const c of s) h = (h * 33 ^ c.codePointAt(0)) >>> 0; return h.toString(36); };
 const evId = e => e.own ? 'p' + e.id : 'f' + hash(e.key || keyOf(e));
-function saveEvents(){ write('mine', mine); write('patches', patches); merge(); softRender(); pushSoon(); }
+function saveEvents(){ write('mine', mine); write('patches', patches); merge(); softRender();
+  // Calendrier trop ancien pour être envoyé tel quel : il est d'abord relu, puis envoyé avec le changement.
+  if (push.on && !demoing && ical && Date.now() - synced > 9e5) sync(); else pushSoon(); }
 function addEvent(v){ const e = {id:hash(v.title + v.start + Math.random()), title:v.title, place:v.place || '', note:v.note || '', start:v.start, end:v.end, all:!!v.all}; mine.push(e); return e; }
 function changeEvent(e, v){
   if (e.own) { mine = mine.map(x => x.id === e.id ? {...x, ...v} : x); return; }
@@ -186,14 +200,16 @@ function remember(at, before, by, mem){
   for (const id of new Set([...Object.keys(p0), ...Object.keys(patches)])) { const o = p0[id] || null, n = patches[id] || null; if (!sameVal(o, n)) l.push({w:'patch', id, o, n}); }
   undos = JSON.parse(JSON.stringify([...undos, {at, date:Date.now(), by, l, mem:mem || []}].slice(-20))); write('undos', undos);
 }
-// Remet les anciennes valeurs, sauf pour ce qui a été modifié à la main depuis. Renvoie le nombre de changements gardés.
+// Remet les anciennes valeurs, sauf pour ce qui a été modifié à la main depuis. Renvoie les changements gardés, annulés, et les souvenirs à remettre.
 function revert(at){
-  const i = undos.findIndex(u => u.at === at); if (i < 0) return -1; let kept = 0;
+  const i = undos.findIndex(u => u.at === at); if (i < 0) return -1; let kept = 0, back = 0; const held = new Set();
   for (const c of undos[i].l) {
-    const own = c.w === 'mine', now = (own ? mine.find(e => e.id === c.id) : patches[c.id]) || null; if (!sameVal(now, c.n)) { kept++; continue; }
+    const own = c.w === 'mine', now = (own ? mine.find(e => e.id === c.id) : patches[c.id]) || null; if (!sameVal(now, c.n)) { kept++; held.add(own ? 'p' + c.id : 'f' + hash(c.id)); continue; } back++;
     if (own) { mine = mine.filter(e => e.id !== c.id); if (c.o) mine.push(c.o); } else if (c.o) patches[c.id] = c.o; else delete patches[c.id];
   }
-  undos.splice(i, 1); write('undos', undos); return kept;
+  // Un souvenir n'est gardé que s'il est lié à un événement modifié depuis.
+  const mems = (undos[i].mem || []).filter(m => !held.has(m.ev) && !held.has((souv.get(m.id) || {}).ev));
+  undos.splice(i, 1); write('undos', undos); return {kept, mems, back:back + mems.length};
 }
 function roomChanges(before, list){
   const now = Date.now(), old = new Map();
@@ -376,7 +392,7 @@ function settings(){
     ? '<p class="small muted mt">Lien enregistré sur cet appareil. ' + official.length + ' cours en mémoire.</p>' + resetBar() + (syncError ? '<p class="error">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn" data-action="sync"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Actualisation…' : 'Actualiser') + '</button><button class="btn danger" data-action="unlink">Retirer le lien</button></div>'
     : '<ol><li>Ouvre ton emploi du temps Lyon 1 sur ordinateur.</li><li>Cherche l’export, puis « Générer URL ».</li><li>Copie le lien et colle-le ici.</li></ol><form id="icalForm" novalidate><label>Lien iCal<input id="icalUrl" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://…univ-lyon1.fr/…" value="' + esc(draft) + '"></label>' + (syncError ? '<p class="error" role="alert">' + esc(syncError) + '</p>' : '') + '<div class="actions"><button class="btn"' + (busy ? ' disabled' : '') + '>' + (busy ? 'Vérification…' : 'Connecter') + '</button><a class="btn soft" href="https://edt.univ-lyon1.fr/portal/planning/calendar" target="_blank" rel="noopener noreferrer">Ouvrir l’EDT</a></div></form>';
   const acc = account ? '<h2>Compte Lyon 1</h2><p class="small muted mt">Connecté avec ' + esc(account) + '. Moodle se met à jour seulement quand tu ouvres son onglet.</p><div class="actions"><button class="btn" data-action="refreshAll">Actualiser notes et mails</button><button class="btn danger" data-action="logout">Se déconnecter</button></div>' : askLogin('Compte Lyon 1') + (bye ? '<p class="small muted mt">Déconnexion précédente en attente du réseau.</p>' : '');
-  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + pushCard() + aiCard() + memCard() + useCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div>' + moodPick() + '</section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare. Si tu actives les notifications, ton lien iCal et tes prochains cours y sont aussi gardés, chiffrés, pour te prévenir appli fermée.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
+  return header('Réglages', 'Ma Doua') + '<div class="stack two"><section class="card">' + acc + '</section><section class="card"><h2>Emploi du temps</h2>' + edt + '</section>' + pushCard() + aiCard() + memCard() + useCard() + '<section class="card"><h2>Apparence</h2><div class="actions">' + [['auto','Automatique'],['light','Clair'],['dark','Sombre']].map(t => '<button class="btn' + (theme === t[0] ? '' : ' soft') + '" data-theme-choice="' + t[0] + '" aria-pressed="' + (theme === t[0]) + '">' + t[1] + '</button>').join('') + '</div>' + moodPick() + '</section><section class="card"><h2>Confidentialité</h2><p class="small muted mt">Ton mot de passe est chiffré avec une clé que seul ton relais Cloudflare possède, puis gardé dans un cookie de cet appareil que la page ne peut pas lire. À chaque actualisation, il traverse le relais, qui ne l’enregistre pas. Tes notes, la liste de tes mails et tes cours restent sur cet appareil pour le hors-ligne. Elles n’y sont pas chiffrées : c’est le verrouillage de ton téléphone ou de ton PC qui les protège. L’assistant et la mémoire sont facultatifs : si tu ne les actives pas, rien n’est envoyé à une IA. La mémoire est chiffrée avant d’être enregistrée dans ta base Cloudflare. Si tu actives les notifications, ton lien iCal et tes prochains cours y sont aussi gardés, chiffrés, pour te prévenir appli fermée.</p><div class="actions"><button class="btn danger" data-action="clear">Tout effacer sur cet appareil</button></div></section></div>';
 }
 
 // ---------- Compte et services Lyon 1 ----------
@@ -1267,7 +1283,7 @@ const nums = s => (fold(s).match(/\d+/g) || []).join();
 function twinOf(v, pool, loose){
   let best = null, top = .5;
   for (const m of pool) {
-    if (m.gone || m.cat !== v.cat || (m.st === 'annule' && !loose) || (nums(m.titre) && nums(v.titre) && nums(m.titre) !== nums(v.titre))) continue;
+    if (m.gone || (v.cat && m.cat !== v.cat) || (m.st === 'annule' && !loose) || (nums(m.titre) && nums(v.titre) && nums(m.titre) !== nums(v.titre))) continue;
     if (v.mat && m.mat && !alike(v.mat, m.mat) && !alike(v.mat, m.titre + ' ' + m.txt)) continue;
     if (!loose && v.date && m.date && !sameDay(v.date, m.date)) continue;
     const s = akin(v, m); if (s > top || (s && s === top && !best)) { best = m; top = s; }
@@ -1388,7 +1404,7 @@ function readOp(o, mails){
     if (!other && +x[2] === d.getDate() && DAYS[d.getDay()] !== x[1]) { sure = Math.min(sure, 1); v.doute = {t:'Le mail dit « ' + x[1] + ' ' + x[2] + ' », mais le ' + x[2] + ' est un ' + DAYS[d.getDay()]}; break; }
   }
   if (v.date && !v.doute && w && +w[2] !== d.getDate() && (fold(quote).match(/(?:dimanche|lundi|mardi|mercredi|jeudi|vendredi|samedi)\s+\d/g) || []).length === 1) { sure = Math.min(sure, 1); v.doute = {t:'Le mail dit « ' + w[1] + ' ' + w[2] + ' » : la date est à vérifier'}; }
-  return {v, sure, moved:MOVED.test(fold(m.subject + ' ' + m.text)), off:/annul|supprim/.test(fold(quote + ' ' + v.titre + ' ' + v.txt)), src:{k:'mail', ref:m.key, label:'Mail de ' + (m.name || m.mail), sub:String(m.subject || '').slice(0, 120), at:m.at, q:has(m) ? quote : ''}};
+  return {v, sure, moved:MOVED.test(fold(m.subject + ' ' + m.text)), off:/\b(annul|supprim)/.test(fold(v.titre)) || (o.op !== 'nouveau' && /\bannul/.test(fold(quote)) && !/\b(pas|non|jamais) annul/.test(fold(quote))), src:{k:'mail', ref:m.key, label:'Mail de ' + (m.name || m.mail), sub:String(m.subject || '').slice(0, 120), at:m.at, q:has(m) ? quote : ''}};
 }
 async function memLearn(mails){
   const words = TK(mails.map(m => m.subject + ' ' + m.text).join(' ')), near = live().filter(m => m.st !== 'termine' && (!m.date || memEnd(m) > Date.now() - 7 * 864e5)).map(m => [m, [...TK(m.titre + ' ' + m.mat)].filter(w => words.has(w)).length]).filter(x => x[1]).sort((a, b) => b[1] - a[1]).slice(0, 12).map(x => x[0]);
@@ -1477,7 +1493,7 @@ Object.assign(TOOLS, {
 });
 
 // ----- Deux IA : si le modèle principal atteint sa limite, un modèle plus léger prend le relais pendant une heure -----
-const SPARE = {gemini:/flash-lite$/, groq:/gpt-oss-20b|qwen/};
+const SPARE = {gemini:/flash-lite(-latest)?$/, groq:/gpt-oss-20b|qwen/};
 const spareOf = () => ai && SPARE[ai.v] ? ai.models.find(m => SPARE[ai.v].test(m) && m !== ai.model) || '' : '';
 const spareOn = () => ai && ai.rest > Date.now() ? spareOf() : '';
 async function talkAi(body, stop){
@@ -1499,14 +1515,16 @@ const memOf = (e, id) => { const m = id && souv.get(id); return m && !m.gone ? m
 function memAfter(e, v, id){ const m = memOf(e, id); if (!m || !v.start) return null; const all = 'all' in v ? v.all : false, date = m.cat === 'devoir' && !all ? v.end : v.start; return {...memFix(m, {date, day:!!all, fin:all || m.cat === 'devoir' ? 0 : v.end}), ev:evId(e)}; }
 function memSync(e, v){ if (!mem.on) return; const n = (v.start !== e.start || v.end !== e.end) && memAfter(e, v); if (n) memPut([n]).catch(x => notify('Mémoire non mise à jour : ' + x.message)); }
 function memUnlink(e){ if (!mem.on) return; const m = live().find(x => x.ev === evId(e)); if (m) memPut([{...m, ev:''}]).catch(() => {}); }
+// Types de souvenirs qu'un nouvel événement peut concerner, d'après son titre.
+const kindsOf = t => { const s = fold(String(t || '')); return /\bcolles?\b/.test(s) ? ['colle'] : /controle|partiel|examen|interro|\b(cc|ds)\b/.test(s) ? ['controle'] : /devoir|\bdm\b|\brend(re|u)\b/.test(s) ? ['devoir'] : ['colle','evenement','cours','rappel']; };
 function applyAi(i){
   const m = chat[i]; if (!m || !m.props || thinking) return; const before = JSON.stringify([mine, patches]), olds = [], news = new Map(), done = [];
   const keep = (n, old) => { if (!n) return; if (!news.has(n.id)) olds.push(old && !old.gone ? {...old} : {id:n.id, gone:true}); news.set(n.id, n); };
   try {
     for (const p of m.props) {
-      if (p.k === 'add') { let first = null; for (let w = 0; w < p.n; w++) { const e = addEvent({...p.v, start:add2(p.v.start, w * 7), end:add2(p.v.end, w * 7)}); first = first || e; } const o = mem.on && (souv.get(p.mem) || twinOf({cat:'colle', titre:p.v.title, mat:'', date:p.v.start}, live())); if (o && !o.gone) keep(memAfter({...first, own:true}, p.v, o.id), o); }
-      else if (p.k === 'edit') { const e = findEvent(p.id), o = mem.on && memOf(e, p.mem); if (o && (p.v.start || p.v.end)) keep(memAfter(e, {start:e.start, end:e.end, ...p.v}, o.id), o); changeEvent(e, {...p.v, ...(p.v.start ? {all:false} : {})}); }
-      else if (p.k === 'drop') { const e = findEvent(p.id), o = mem.on && (souv.get(p.mem) || live().find(x => x.ev === p.id)); if (o && !o.gone) keep({...memFix(o, {st:'annule'}), ev:''}, o); removeEvent(e); }
+      if (p.k === 'add') { let first = null; for (let w = 0; w < p.n; w++) { const e = addEvent({...p.v, start:add2(p.v.start, w * 7), end:add2(p.v.end, w * 7)}); first = first || e; } const o = mem.on && (souv.get(p.mem) || twinOf({cat:'', titre:p.v.title, mat:'', date:p.v.start}, live().filter(x => kindsOf(p.v.title).includes(x.cat)))); if (o && !o.gone) keep(memAfter({...first, own:true}, p.v, o.id), o); }
+      else if (p.k === 'edit') { const e = findEvent(p.id), o = mem.on && memOf(e, p.mem); if (o && (p.v.start || p.v.end)) keep(memAfter(e, {start:e.start, end:e.end, all:!p.v.start && !!e.all, ...p.v}, o.id), o); changeEvent(e, {...p.v, ...(p.v.start ? {all:false} : {})}); }
+      else if (p.k === 'drop') { const e = findEvent(p.id), o = mem.on && memOf(e, p.mem); if (o && !o.gone) keep({...memFix(o, {st:'annule'}), ev:''}, o); removeEvent(e); }
       else if (p.k === 'back') delete patches[p.key];
       else if (p.k === 'remind') keep(fresh1({cat:'rappel', ...p.v, lock:true, src:[{k:'moi', ref:'moi', label:'Toi, dans l’assistant', at:Date.now()}]}));
       done.push(p.t.replace(/^Ajouter/, 'Ajouté').replace(/^Modifier/, 'Modifié').replace(/^Supprimer/, 'Supprimé').replace(/^Masquer/, 'Masqué').replace(/^Rétablir/, 'Rétabli'));
@@ -1667,34 +1685,57 @@ function simCalc(u){
   for (const p of s.plus) { const c = simNum(p.c) || 0, v = simNum(p.v); if (v === null) r.k += c; else { r.sum += c * Math.min(20, v); r.c += c; } }
   r.all = r.c ? r.sum / r.c : null; return r;
 }
+// Une décimale suffit : le résultat reste une estimation.
+const nf1 = n => n.toLocaleString('fr-FR', {maximumFractionDigits:1}), simBig = (t, v, cls) => '<span class="simmain' + (cls || '') + '"><small>' + t + '</small><b>' + v + '</b></span>';
 function simSay(u){
-  const r = simCalc(u), big = (v, t) => '<p class="simbig">' + v + '<small>/20</small></p><p class="small muted">' + t + '</p>';
-  if (!r.c && !r.k) return '<p class="muted">Donne un coefficient à au moins une note.</p>';
-  if (!r.k) return big(nf(r.all), 'ta moyenne avec ces notes.');
-  if (r.goal === null || r.goal > 20) return '<p class="muted">Donne un objectif entre 0 et 20.</p>';
+  const r = simCalc(u), of = v => '≈ ' + v + '<i>/20</i>', say = t => '<p class="small muted">' + t + '</p>', now = r.now === null ? '' : '<span class="simside"><small>Actuelle</small><b>≈ ' + nf1(r.now) + '</b></span>';
+  if (!r.c && !r.k) return say('Donne un coefficient à au moins une note.');
+  if (!r.k) return simBig('Moyenne estimée', of(nf1(r.all))) + now + say('Avec les notes et les coefficients ci-dessous.');
+  if (r.goal === null || r.goal > 20) return say('Choisis un objectif entre 0 et 20.');
   const need = (r.goal * (r.c + r.k) - r.sum) / r.k, top = (r.sum + 20 * r.k) / (r.c + r.k);
-  if (need <= 0) return '<p class="simok">Objectif déjà assuré</p><p class="small muted">Même avec 0 aux notes à venir, tu finis à ' + nf(r.sum / (r.c + r.k)) + '.</p>';
-  if (need > 20) return '<p class="simno">Objectif hors d’atteinte</p><p class="small muted">Avec 20 partout, tu finirais à ' + nf(Math.floor(top * 100) / 100) + '.</p>';
-  return big(nf(Math.ceil(need * 100 - 1e-6) / 100), 'à avoir en moyenne aux notes à venir pour finir à ' + nf(r.goal) + '.');
+  if (need <= 0) return simBig('Objectif ' + nf(r.goal), 'Assuré', ' good') + now + say('Même avec 0 aux notes à venir, tu finirais vers ' + nf1(Math.floor(r.sum / (r.c + r.k) * 10) / 10) + '.');
+  if (need > 20) return simBig('Objectif ' + nf(r.goal), 'Hors d’atteinte', ' bad') + now + say('Avec 20 partout, tu finirais vers ' + nf1(Math.floor(top * 10) / 10) + '.');
+  return simBig('Il te faut', of(nf1(Math.ceil(need * 10 - 1e-6) / 10))) + now + say('en moyenne aux notes à venir, pour finir à ' + nf(r.goal) + '.');
 }
-const simAvg = u => { const r = simCalc(u); return r.all === null ? '–' : nf(r.all); };
-function simTotal(){ let s = 0, c = 0; for (const u of data.grades.units) { const r = simCalc(u), e = simNum(simGet(u).e) || 0; if (r.all !== null) { s += r.all * e; c += e; } } return c ? nf(s / c) + ' / 20' : '–'; }
-const simIn = (k, v, label, text) => '<input class="simin' + (text ? ' text' : '') + '" id="sim-' + esc(k) + '" data-sim="' + esc(k) + '" value="' + esc(v) + '" aria-label="' + esc(label) + '" autocomplete="off"' + (text ? ' maxlength="40"' : ' inputmode="decimal" maxlength="6"') + '>';
+function simIf(u){
+  const r = simCalc(u); if (!r.k) return '';
+  return '<p class="lbl">Si tu as… aux notes à venir</p><div class="simifs">' + [8, 10, 12, 15].map(v => { const x = (r.sum + v * r.k) / (r.c + r.k); return '<span class="' + (r.goal !== null && x >= r.goal - 1e-9 ? 'yes' : '') + '"><small>' + v + '/20</small><b>' + nf1(Math.floor(x * 10 + 1e-6) / 10) + '</b></span>'; }).join('') + '</div><p class="small muted mt">Moyenne finale estimée. En couleur : objectif atteint.</p>';
+}
+const simAvg = u => { const r = simCalc(u); return r.all === null ? '–' : '≈ ' + nf1(r.all); };
+function simTotal(){ let s = 0, c = 0; for (const u of data.grades.units) { const r = simCalc(u), e = simNum(simGet(u).e) || 0; if (r.all !== null) { s += r.all * e; c += e; } } return c ? '≈ ' + nf1(s / c) + ' / 20' : '–'; }
+const simIn = (k, v, label, text, hint) => '<input class="simin' + (text ? ' text' : '') + '" id="sim-' + esc(k) + '" data-sim="' + esc(k) + '" value="' + esc(v) + '" aria-label="' + esc(label) + '" autocomplete="off"' + (hint ? ' placeholder="' + hint + '"' : '') + (text ? ' maxlength="40"' : ' inputmode="decimal" maxlength="6"') + '>';
+const simStep = (k, v, label) => '<div class="step"><button type="button" data-simstep="' + esc(k) + '" data-by="-1" aria-label="Baisser : ' + esc(label) + '">−</button>' + simIn(k, v, label) + '<button type="button" data-simstep="' + esc(k) + '" data-by="1" aria-label="Augmenter : ' + esc(label) + '">+</button></div>';
+const simZero = (s, i) => !simNum(simCoef(s, i));
 function simScreen(){
   if (!account) return guard('Simulateur', 'Moyenne');
   const u = simUnit(); if (!u) return header('Simulateur', 'Moyenne') + '<section class="card">' + state('grades', '<p class="muted">Aucune matière pour ce semestre.</p>') + '</section>';
-  const s = simGet(u), l = u.items.filter(i => i.num), us = data.grades.units;
-  return header('Simulateur', 'Moyenne') + (us.length > 1 ? '<div class="chips mb">' + us.map(x => '<button data-simue="' + esc(simId(x)) + '" class="' + (x === u ? 'on' : '') + '">' + esc(x.title) + '</button>').join('') + '</div>' : '') + '<div class="stack two"><section class="card"><h2>' + esc(u.title) + '</h2><div class="simrow"><span>Mon objectif sur 20</span>' + simIn('goal', s.goal, 'Objectif sur 20') + '</div><div id="simOut" class="simout" aria-live="polite">' + simSay(u) + '</div></section>'
-    + '<section class="card"><h2>Notes à venir</h2><p class="small muted mt">Laisse la note vide pour savoir combien il te faut.</p><div class="simplus small muted"><span>Nom</span><span>Coef.</span><span>Note /20</span><span></span></div>' + s.plus.map((p, i) => '<div class="simplus">' + simIn('pn|' + i, p.n, 'Nom de la note', true) + simIn('pc|' + i, p.c, 'Coefficient') + simIn('pv|' + i, p.v, 'Note supposée sur 20') + '<button class="iconbtn" data-simdrop="' + i + '" aria-label="Retirer cette note">' + ico('trash') + '</button></div>').join('') + '<div class="actions"><button class="btn soft" data-action="simAdd">Ajouter une note</button></div></section>'
-    + '<section class="card"><h2>Mes notes</h2><p class="small muted mt">Vérifie les coefficients : Tomuss ne les donne pas toujours. Mets 0 pour ne pas compter une note.</p>' + (l.length ? l.map(i => '<div class="simrow"><span><strong>' + esc(i.name) + '</strong><span class="small muted">' + nf(i.value) + ' / ' + nf(i.max || 20) + (i.max ? '' : ' (barème supposé)') + '</span></span>' + simIn('c|' + i.id, simCoef(s, i), 'Coefficient de ' + i.name) + '</div>').join('') : '<p class="muted mt">Aucune note chiffrée pour le moment.</p>') + '</section>'
-    + '<section class="card"><h2>Semestre</h2><div class="simrow"><span>Moyenne estimée</span><b id="simAll">' + simTotal() + '</b></div>' + us.map(x => '<div class="simrow"><span><strong>' + esc(x.title) + '</strong><span class="small muted" data-simavg="' + esc(simId(x)) + '">' + simAvg(x) + '</span></span>' + simIn('e|' + simId(x), simGet(x).e, 'Coefficient de ' + x.title) + '</div>').join('') + '<p class="small muted mt">Estimation : les règles exactes (compensation, seuils, absences) sont celles de ta licence.</p></section></div>';
+  const s = simGet(u), l = u.items.filter(i => i.num), us = data.grades.units, g = simNum(s.goal), away = u.items.filter(i => follow(i) && !i.num).length;
+  return header('Simulateur', 'Moyenne') + (us.length > 1 ? '<div class="chips simues">' + us.map(x => '<button data-simue="' + esc(simId(x)) + '" class="' + (x === u ? 'on' : '') + '" aria-pressed="' + (x === u) + '">' + esc(x.title) + ' <small data-simavg="' + esc(simId(x)) + '">' + simAvg(x) + '</small></button>').join('') + '</div>' : '')
+    + '<div id="simBar" class="simbar glass" aria-live="polite">' + simSay(u) + '</div>'
+    + '<div class="stack two"><section class="card"><div class="simhead"><h2>Mon objectif</h2>' + simStep('goal', s.goal, 'Objectif sur 20') + '</div><input type="range" class="simrange" id="simGoal" data-sim="goal" min="0" max="20" step="0.5" value="' + (g === null ? 10 : Math.min(20, g)) + '" aria-label="Objectif sur 20"><div class="simgoals">' + [[10, 'Valider'], [12, 'Assez bien'], [14, 'Bien'], [16, 'Très bien']].map(x => '<button type="button" data-simgoal="' + x[0] + '" aria-pressed="' + (g === x[0]) + '"><b>' + x[0] + '</b><small>' + x[1] + '</small></button>').join('') + '</div><div id="simIf">' + simIf(u) + '</div><p class="simwarn small"><strong>Simple estimation.</strong> Elle ignore la compensation, les notes minimales, les absences et les règles propres à ton UE.' + (away ? ' Ici, ' + (away > 1 ? away + ' cases sans note (absence, statut) ne sont pas comptées.' : '1 case sans note (absence, statut) n’est pas comptée.') : '') + '</p></section>'
+    + '<section class="card"><h2>Notes à venir</h2><p class="small muted mt">Laisse la note vide pour savoir combien il te faut, ou écris-en une pour tester.</p>' + s.plus.map((p, i) => '<div class="simnext"><div class="simname">' + simIn('pn|' + i, p.n, 'Nom de la note', true) + '<button class="iconbtn" data-simdrop="' + i + '" aria-label="Retirer cette note">' + ico('trash') + '</button></div><div class="simpair"><div><small class="muted">Coefficient</small>' + simStep('pc|' + i, p.c, 'Coefficient') + '</div><div><small class="muted">Note sur 20</small>' + simIn('pv|' + i, p.v, 'Note supposée sur 20', false, 'à trouver') + '</div></div></div>').join('') + '<div class="actions"><button class="btn soft" data-action="simAdd">Ajouter une note</button></div></section>'
+    + '<section class="card"><h2>Mes notes</h2><p class="small muted mt">Vérifie les coefficients : Tomuss ne les donne pas toujours. À 0, la note n’est pas comptée.</p>' + (l.length ? l.map(i => '<div class="simrow' + (simZero(s, i) ? ' off' : '') + '" data-simrow="' + esc(i.id) + '"><span><strong>' + esc(i.name) + '</strong><span class="small muted">' + nf(i.value) + ' / ' + nf(i.max || 20) + (i.max ? '' : ' (barème supposé)') + '</span></span>' + simStep('c|' + i.id, simCoef(s, i), 'Coefficient de ' + i.name) + '</div>').join('') : '<p class="muted mt">Aucune note chiffrée pour le moment.</p>') + '<div class="actions"><button class="btn soft" data-action="simReset">Réinitialiser cette matière</button></div></section>'
+    + '<section class="card"><div class="simhead"><h2>Semestre</h2><b id="simAll">' + simTotal() + '</b></div><p class="small muted mt">Règle le coefficient (ou les crédits ECTS) de chaque matière.</p>' + us.map(x => '<div class="simrow"><span><strong>' + esc(x.title) + '</strong><span class="small muted" data-simavg="' + esc(simId(x)) + '">' + simAvg(x) + '</span></span>' + simStep('e|' + simId(x), simGet(x).e, 'Coefficient de ' + x.title) + '</div>').join('') + '</section></div>';
 }
-// La frappe met à jour les résultats sans redessiner les champs : le clavier de l'iPhone reste ouvert.
-function simType(t){
-  const k = t.dataset.sim, j = k.indexOf('|'), a = j < 0 ? k : k.slice(0, j), b = k.slice(j + 1), u = a === 'e' ? data.grades.units.find(x => simId(x) === b) : simUnit(); if (!u) return; const s = simEdit(u);
-  if (a === 'goal') s.goal = t.value; else if (a === 'e') s.e = t.value; else if (a === 'c') s.c[b] = t.value; else if (s.plus[+b]) s.plus[+b][a[1]] = t.value;
-  write('sim', sim); $('simOut').innerHTML = simSay(simUnit()); $('simAll').textContent = simTotal();
-  document.querySelectorAll('[data-simavg]').forEach(n => { const x = data.grades.units.find(y => simId(y) === n.dataset.simavg); if (x) n.textContent = simAvg(x); }); shown = simScreen();
+// Les résultats changent sans redessiner les champs : le clavier de l'iPhone reste ouvert.
+function simPaint(){
+  const u = simUnit(), s = simGet(u), g = simNum(s.goal), at = document.activeElement, n = $('sim-goal'), r = $('simGoal');
+  $('simBar').innerHTML = simSay(u); $('simIf').innerHTML = simIf(u); $('simAll').textContent = simTotal();
+  if (n !== at) n.value = s.goal; if (r !== at && g !== null) r.value = g;
+  document.querySelectorAll('[data-simgoal]').forEach(b => b.setAttribute('aria-pressed', +b.dataset.simgoal === g));
+  document.querySelectorAll('[data-simrow]').forEach(b => { const i = u.items.find(x => x.id === b.dataset.simrow); if (i) b.classList.toggle('off', simZero(s, i)); });
+  document.querySelectorAll('[data-simavg]').forEach(b => { const x = data.grades.units.find(y => simId(y) === b.dataset.simavg); if (x) b.textContent = simAvg(x); }); shown = simScreen();
+}
+function simSet(k, v){
+  const j = k.indexOf('|'), a = j < 0 ? k : k.slice(0, j), b = k.slice(j + 1), u = a === 'e' ? data.grades.units.find(x => simId(x) === b) : simUnit(); if (!u) return; const s = simEdit(u);
+  if (a === 'goal') s.goal = v; else if (a === 'e') s.e = v; else if (a === 'c') s.c[b] = v; else if (s.plus[+b]) s.plus[+b][a[1]] = v;
+  write('sim', sim); simPaint();
+}
+const simType = t => simSet(t.dataset.sim, t.type === 'range' ? t.value.replace('.', ',') : t.value);
+// Boutons − et + : petits pas pour les petites valeurs, pas de 5 pour les pourcentages.
+function simBy(k, by){
+  const n = $('sim-' + k); if (!n) return; const goal = k === 'goal', v = simNum(n.value) ?? (goal ? 10 : 1), p = goal ? .5 : by > 0 ? (v >= 10 ? 5 : v >= 1 ? 1 : .5) : v > 10 ? 5 : v > 1 ? 1 : .5;
+  n.value = String(Math.max(0, Math.min(goal ? 20 : 999, Math.round((v + by * p) * 100) / 100))).replace('.', ','); simSet(k, n.value);
 }
 
 // ---------- Recherche dans toute l'appli ----------
@@ -1739,17 +1780,19 @@ const pushCan = () => 'serviceWorker' in navigator && 'PushManager' in window &&
 const onApple = /iPhone|iPad/.test(navigator.userAgent), installed = () => navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 function pushData(){
   const now = Date.now(), lim = now + 21 * 864e5;
-  const ev = events.filter(e => !e.all && e.end > now && e.start < lim).slice(0, 220).map(e => { const k = e.own ? '' : e.key || keyOf(e); return {k, t:e.title.slice(0, 100), p:(e.place || '').slice(0, 80), s:e.start, e:e.end, ...(e.own || e.key || (k.startsWith('u|') && k.slice(2).includes('|')) ? {m:1} : {})}; });
+  const ev = events.filter(e => !e.all && e.end > now && e.start < lim).slice(0, 220).map(e => { const k = e.own ? '' : e.key || keyOf(e); return {k, t:e.title.slice(0, 100), p:(e.place || '').slice(0, 80), s:e.start, e:e.end, ...(e.own || e.key ? {m:1} : {})}; });
   const us = push.note && rssKey && data.grades ? data.grades.units : [], code = u => String(u.code || u.title).slice(0, 80);
   // Pour l'alerte « nouvelle note » : noms des matières et des épreuves déjà affichées ici, jamais les notes.
   const ue = us.slice(0, 40).map(u => [code(u), u.title.slice(0, 80)]), kn = us.flatMap(u => u.items.filter(follow).map(i => data.grades.sem + '|' + norm(code(u)) + '|' + norm(i.name).slice(0, 80) + '|' + (i.num ? 'n' : 's'))).slice(0, 300);
   return {note:!!push.note && !!rssKey, rss:push.note ? rssKey : '', ue, kn, ical, lead:push.lead, chg:!!push.chg, morn:push.morn, ev, hide:Object.keys(patches).filter(k => patches[k].hide).slice(-200)};
 }
+// « ready » n'arrive jamais si le mode hors ligne n'a pas pu s'installer : on n'attend pas plus de 10 secondes.
+const swReady = () => Promise.race([navigator.serviceWorker.ready, wait(1e4).then(() => { throw new Error('Le mode hors ligne ne s’est pas installé. Ferme puis rouvre l’appli et réessaie.'); })]);
 async function pushSend(force){
   if (!push.on || !account || demoing) return;
   // Un vieux calendrier ne doit pas remplacer celui, plus récent, que le serveur surveille.
   if (!force && ical && Date.now() - synced > 9e5) return;
-  const r = await navigator.serviceWorker.ready; let s = await r.pushManager.getSubscription();
+  const r = await swReady(); let s = await r.pushManager.getSubscription();
   if (!s) { if (Notification.permission !== 'granted') { pushForget(); softRender(); return; } s = await r.pushManager.subscribe({userVisibleOnly:true, applicationServerKey:vecKey((await api('push-key')).key)}); }
   const j = s.toJSON(), body = {sub:{endpoint:j.endpoint, p256dh:j.keys.p256dh, auth:j.keys.auth}, ...pushData()}, sig = hash(JSON.stringify(body));
   if (!force && sig === read('pushsig', '')) return;
@@ -1897,6 +1940,7 @@ const ACTIONS = {
   async pushOff(){ const id = push.id; pushForget(); render(); try { if (id) await api('push-off', {id}); pushOut = ''; notify('Notifications désactivées'); } catch (e) { notify('Désactivées sur cet appareil.'); } },
   async pushTest(){ try { await api('push-test', {id:push.id}); notify('Envoyée : elle arrive dans quelques secondes'); } catch (e) { notify(e.message); } },
   simAdd(){ const s = simEdit(simUnit()); s.plus.push({n:'Note à venir', c:'1', v:''}); write('sim', sim); render(); },
+  simReset(){ const u = simUnit(); if (!u || !confirm('Remettre « ' + u.title + ' » comme au départ ?')) return; delete sim[simKey(u)]; write('sim', sim); render(); },
   tintReset(){ if (!confirm('Remettre les couleurs automatiques pour toutes les matières ?')) return; colors = {}; write('colors', colors); TINT.clear(); render(); },
   quitDemo(){ history.replaceState(null, '', '/'); location.reload(); }
 };
@@ -1913,8 +1957,8 @@ document.addEventListener('click', e => {
   else if (d.todo) todoDo(d.todo, d.id, b);
   else if (d.memcat !== undefined) { memCat = d.memcat; memPaint(); }
   else if (d.undo) {
-    const u = undos.find(x => x.at === +d.undo), m = chat.find(x => x.at === +d.undo), kept = revert(+d.undo); if (kept < 0) return;
-    if (u.mem && u.mem.length && !kept) memPut(u.mem).catch(() => {}); if (m) m.undone = true; keepChat(); saveEvents(); render(); notify(kept ? 'Annulé, sauf ' + kept + (kept > 1 ? ' éléments modifiés' : ' élément modifié') + ' depuis' : 'Changements annulés');
+    const m = chat.find(x => x.at === +d.undo), r = revert(+d.undo); if (r === -1) return; const kept = r.kept;
+    if (r.mems.length) memPut(r.mems).catch(() => {}); if (m && r.back) m.undone = true; keepChat(); saveEvents(); render(); notify(!r.back ? 'Rien à annuler : tout a été modifié depuis' : kept ? 'Annulé, sauf ' + kept + (kept > 1 ? ' éléments modifiés' : ' élément modifié') + ' depuis' : 'Changements annulés');
   }
   else if (d.apply) applyAi(+d.apply);
   else if (d.nope) { const m = chat[+d.nope]; delete m.props; m.nope = true; keepChat(); render(); }
@@ -1940,6 +1984,8 @@ document.addEventListener('click', e => {
   else if (d.mood) { mood = d.mood; write('mood', mood); applyTheme(); render(); }
   else if (d.tint !== undefined) { if (!current) return; const k = subj(current.title); if (d.tint === '') delete colors[k]; else colors[k] = +d.tint; write('colors', colors); TINT.clear(); b.parentNode.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === b)); render(); }
   else if (d.simue) { simUe = d.simue; render(); }
+  else if (d.simstep) simBy(d.simstep, +d.by);
+  else if (d.simgoal) { $('sim-goal').value = d.simgoal; simSet('goal', d.simgoal); }
   else if (d.simdrop) { const s = simEdit(simUnit()); s.plus.splice(+d.simdrop, 1); write('sim', sim); render(); }
   else if (d.pushpref) { push[d.pushpref] = !push[d.pushpref]; pushPrefs(); }
   else if (d.course) {
@@ -1982,6 +2028,8 @@ document.addEventListener('submit', e => {
     links = l; $('importDialog').close(); saveLinks();
   }
 });
+// Toucher un nombre du simulateur le sélectionne : on tape directement le nouveau.
+document.addEventListener('focusin', e => { if (e.target.matches('.simin:not(.text)')) e.target.select(); });
 document.addEventListener('input', e => { if (e.target.id === 'findAll') findPaint(); else if (e.target.id === 'courseFind') { find = e.target.value; findCourses(); } else if (e.target.id === 'memFind') { memQ = e.target.value; memPaint(); } else if (e.target.dataset.sim) simType(e.target); });
 document.addEventListener('change', e => { if (e.target.id === 'aiWho') { profile = e.target.value.trim().slice(0, 80) || 'étudiant'; write('profile', profile); notify('Profil enregistré'); } else if (e.target.id === 'eventAll') $('eventHours').hidden = e.target.checked; else if (e.target.id === 'eventDay') { if ($('eventLast').value < e.target.value) $('eventLast').value = e.target.value; } else if (e.target.id === 'aiModel') { ai.model = e.target.value; write('ai', ai); notify('Modèle changé'); } else if (e.target.id === 'ai2Model') { ai2.model = e.target.value; write('ai2', ai2); notify('Modèle changé'); } else if (e.target.id === 'aiName') aiForm(e.target.value); else if (e.target.id === 'pushLead') { push.lead = +e.target.value; pushPrefs(); } else if (e.target.id === 'pushMorn') { push.morn = +e.target.value; pushPrefs(); } });
 $('aiKey').addEventListener('input', e => { const v = guessAi(e.target.value.trim()); if (v) aiForm(v); });
